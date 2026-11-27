@@ -131,4 +131,5 @@ async def test_watcher_wraps_calls_via_asyncio_to_thread(monkeypatch):
     assert "complete_handoff" in wrapped
     # FORK-ONLY (#221): the stale-request sweep must run BEFORE the listing, so an abandoned
     # 'pending' row can never be executed by a later gateway start.
-    assert wrapped.index("expire_stale_handoffs") < wrapped.index("list_pending_handoffs")
+    assert "expire_stale_handoffs" in wrapped
+    assert list(coordination.threads).index("expire_stale_handoffs") < list(coordination.threads).index("list_pending_handoffs")
