@@ -15,8 +15,8 @@ stamp. An entry without a SHA is a rumor, not a claim.
 historical, not a complete semantic audit against R.
 
 The `agent_id` HTTP projection and parent-filtered pinned backfill regressions found
-in R were corrected in the uncommitted working tree. The focused
-`tests/gateway/test_agent_id_propagation.py` passes (12 tests). This does not change R.
+in R were corrected in follow-up `b65c7f17da`. The focused
+`tests/gateway/test_agent_id_propagation.py` passes (12 tests). R remains unchanged.
 The full fork-drop scan completed with exit 1 and 4,088 findings; adoption noise and
 fork contracts remain partially dispositioned. Full suite and host/credential checks
 are incomplete. Rohit approved adopting the claim-based release architecture,
@@ -316,7 +316,7 @@ longer exist anywhere in `--after` (default `HEAD`). Exit 1 lists drops; allowli
 (renames, sunsets, convergence) in `scripts/fork_drops_allowlist.txt` with a reason. Use `--seams-only`
 to verify that pinned fork-only core seams still exist (with `--after <worktree>` to check an uncommitted tree).
 
-**Scanner inspection errors — 2026-11-27:** `extract_added()` now uses the checked `git()` helper, so a failed `git show` raises instead of silently contributing no candidates. Covered by `tests/scripts/test_check_fork_drops.py::test_failed_commit_inspection_raises`. This does not add merge-resolution or non-Python coverage; those still require independent review. Provenance: pending commit (not yet committed).
+**Scanner inspection errors — 2026-11-27:** `extract_added()` uses the checked `git()` helper, so a failed `git show` raises instead of silently contributing no candidates. Covered by `tests/scripts/test_check_fork_drops.py::test_failed_commit_inspection_raises`. Merge-resolution and non-Python coverage still require independent review. Scanner follow-up provenance: `b65c7f17daa5e53746b8e8d7c998b15c7134b527`.
 
 **Upgrade checklist (run all three before merging an upgrade).**
 1. *Missing-parts check* — `scripts/check_fork_drops.py` (above). Two one-hour timeouts established that repeated tree grep was not a viable full-range gate. Snapshot inspection resolves immutable commits, performs one constant-size, path/attribute-aware Git symbol scan, then verifies each candidate's original ERE only against its narrowed blob bucket. Literals stream through regular-file blobs (including binary and excluded paths), using bounded escaped Python byte-regex unions and overlapping chunk windows. Matched literals retire immediately, but all object frames are still read and checked. Raw NUL path framing avoids quoted-path/colon ambiguity; malformed objects, partial reads and Git diagnostics fail closed. Candidate attribution and before/after subtraction are unchanged. **Unverified:** no new timings/full scan yet; compare small fixed ranges and scaled synthetic literals with the previous implementation before another deadline-bound full-range run. Remaining costs: candidate-dependent exact Git subprocesses, broad-hit output/path/blob incidence memory, and regex work proportional to the number of pending 256-literal batches; this is not a linear-time automaton. Inherited locale and Git binary/diff-driver semantics remain authoritative. Candidate extraction still excludes merges, non-Python changes and the registered submodule; submodule seams still inspect their checked-out worktree. An unfinished run remains an unmet gate.
