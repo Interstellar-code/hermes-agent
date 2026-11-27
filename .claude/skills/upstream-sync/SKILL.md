@@ -1,6 +1,6 @@
 ---
 name: upstream-sync
-description: Sync an upstream release into the Hermes fork safely.
+description: Use when merging a chosen NousResearch/hermes-agent release into the Interstellar-code fork on a sync branch, with preservation gates and a reviewed PR. Not for publishing a release (use `release`).
 ---
 
 # Upstream sync
@@ -10,8 +10,8 @@ Maintainer workflow for `Interstellar-code/hermes-agent`, upstream `NousResearch
 ## Rules
 
 - Fork only. Every GitHub mutation explicitly targets `Interstellar-code/hermes-agent`. Never publish, comment, or open PRs upstream.
-- Ask Rohit before committing, pushing, merging a PR, or publishing. Building the skills does not authorize any of these operations.
-- Never merge upstream directly on main; use `sync/upstream-<label>`.
+- Ask Rohit before committing, pushing, merging a PR, or publishing.
+- Never merge upstream directly on main; use `sync/upstream-<label>`, where `<label>` is the chosen upstream tag (for example `sync/upstream-v0.23.4`).
 - Never discard user changes, stash, reset hard, or force push. Stop on a dirty checkout or uncertain disposition. Whole-file side selection on a conflicted path is allowed only with a recorded disposition; restoring or overwriting the working tree outside the merge is banned.
 - Preserve fork behavior, not merely paths. Ask before retirement, convergence that removes a fork contract, or any uncertain conflict.
 - After three materially different failed attempts, stop and report exact errors. No silent workaround or suppressed gate.
@@ -32,13 +32,13 @@ The drop checker omits merge resolutions and non-Python candidate extraction. It
 ### 1. Preflight and choose the release
 
 1. Read the registry and applicable repository instructions. Record clean status, fork main SHA F, origin/upstream URLs, Git version, and release activity. Origin must be the fork; upstream must be NousResearch. Do not alter unrelated work.
-2. Fetch upstream tags into an isolated namespace: `git fetch --no-tags upstream 'refs/tags/*:refs/upstream-tags/*'`. The refspec has no `+`, so a moved upstream tag is rejected; a non-zero exit means stop and investigate, not partial success.
-3. List upstream GitHub releases with dates and prerelease status. Ask Rohit which release; do not pick one automatically. Pin tag object and peeled commit U, provenance and signature result where available.
+2. Fetch upstream tags into an isolated namespace, and detect moved tags yourself. Git refuses a non-`+` tag update only under `refs/tags/`; under `refs/upstream-tags/` a moved tag is updated silently with exit 0. So: `git for-each-ref --format='%(refname) %(objectname)' refs/upstream-tags > before.txt`, then `git fetch --no-tags upstream 'refs/tags/*:refs/upstream-tags/*'`, then the same `for-each-ref` into `after.txt`. Any ref present in `before.txt` with a different object in `after.txt` means an upstream tag moved: stop and investigate. A non-zero fetch exit also means stop, not partial success.
+3. List upstream GitHub releases with dates and prerelease status: `gh release list --repo NousResearch/hermes-agent --limit 20`. Ask Rohit which release; do not pick one automatically. Pin tag object and peeled commit U, provenance and signature result where available.
 4. Establish B, the last *content-integrated* upstream commit, using the registry and prior integration evidence. Verify B is an ancestor of U; otherwise stop for rollback/rewrite analysis. Record actual merge-base separately.
 
 ### 2. Inventory before integration
 
-Create a dated sync report in the session artifacts. Its header records B, F, U, tool versions and all command exit statuses. Include a ledger with these columns:
+Create a dated sync report at `docs/sync-reports/<YYYY-MM-DD>-<upstream-tag>.md` (create the folder if missing; it is committed on the sync branch with the registry changes). Its header records B, F, U, tool versions and all command exit statuses. Include a ledger with these columns:
 
 `candidate path/commit | owning feature | behavior/consumers | provenance | tests | disposition | evidence | unresolved risk`.
 
@@ -52,7 +52,7 @@ Create a dated sync report in the session artifacts. Its header records B, F, U,
 
 Require Git support for `merge-tree --write-tree --merge-base` (Git 2.40 or newer). Missing objects in a partial clone or failed lazy fetching are hard failures, not conflicts. Preview with `git merge-tree --write-tree --merge-base=B F U`; exit 0 means clean, 1 means conflicts, any other failure blocks.
 
-If the actual ancestry already represents B correctly, use a normal no-commit merge on the sync branch. Otherwise use this topology repair only after reviewing and approving B:
+If the actual ancestry already represents B correctly, use a normal merge: from a clean tree, `git switch -c sync/upstream-<label> F`, then `git merge --no-ff --no-commit <peeled-U>` and resolve as in step 3 below. Otherwise use this topology repair only after reviewing and approving B:
 
 1. Create a zero-tree-change graft M with `git commit-tree F^{tree} -p F -p B -m "<why B is the prior integrated tree>"`. `-m`/`-F` is required or it waits on stdin. This bypasses commit hooks: apply the project's required checks explicitly. Ask permission before creating the commit.
 2. Verify `git diff F M` is empty, parent order is F then B, and `git merge-base --all M U` returns only B. If not, stop.
@@ -60,31 +60,31 @@ If the actual ancestry already represents B correctly, use a normal no-commit me
 4. Before abandoning an in-progress merge, record/export work and ask Rohit; do not run destructive recovery over worker/user edits. `merge-tree` alone provides no merge index or abort state.
 5. After reconciliation, the integration commit must retain parents M and U (or F and U for a normal merge). The ancestry graft is not evidence that either side's content survived.
 
-Exercise the selected method in a disposable repository before using it: independent additions, upstream deletion, conflicting edits and their resolution, renamed paths, gitlink survival, subsequent upstream changes, and PR merge topology. Verify result trees as well as parents. Stop if a case is unverified; do not claim a toy fixture proves real behavior.
+Exercise the selected method in a disposable repository before using it: independent additions, upstream deletion, conflicting edits and their resolution, renamed paths, gitlink survival, and subsequent upstream changes. Verify result trees as well as parents. Stop if a case is unverified; do not claim a toy fixture proves real behavior.
 
 ### 4. Preservation gates and registry
 
 1. Record result commit R. Compare B→U and F→R; account for every intentional omission and fork change. Update every affected registry row in the same divergence-touching commit, including moved paths and tests.
 2. Verify each active fork-added path or approved replacement. For memory, separately verify `.gitmodules`, the gitlink and provider shim. By default keep the exact F gitlink; a change requires compatibility evidence, tests and Rohit's approval. Initialize the submodule and prove its HEAD equals R's gitlink before seam checks.
-3. Run the checker with the interpreter `scripts/run_tests.sh` selects, never bare `python` (bare `python` resolves outside the project venv on this Mac). Determine it once: `scripts/run_tests.sh` probes `.venv` then `venv` and skips any without pytest; on this checkout that is `venv/bin/python`. Then `venv/bin/python scripts/check_fork_drops.py --before F --fork-base H --after R`, where H is a recorded common-history fork boundary justified by the prior audit. Do not substitute B when B is not an ancestor of F. Record the interpreter, scanned commit count and exclusions. Review all findings and allowlist reasons. The checker's commit enumeration includes tree-adopt commits as "fork" commits, so expect upstream-authored symbol noise; allowlist reasons must say so. A timeout or subprocess error is not a pass. A non-UTF-8 diff byte now aborts the scan by design. Independently inspect merge-resolution, non-Python, submodule and inline behavior; the checker cannot scan an F→R tree diff directly.
-   **Measured cost, 2026-11-27 (this checkout):** 3 commits 0.4 s, 25 commits 21 s, 75 commits 141 s — roughly quadratic, because every distinct candidate triggers cached whole-tree `git grep`s per distinct ref. 425 commits did not finish in 30 minutes. The registry's "~15 min" is stale. Run the full scan in the background with an explicit deadline, record elapsed time, and treat an unfinished or killed run as an unmet gate. For iteration, scan a bounded range first; the release gate still needs the full range.
+3. Run the checker with the interpreter `scripts/run_tests.sh` selects, never bare `python` (bare `python` resolves outside the project venv on this Mac). Determine it once: `scripts/run_tests.sh` probes `.venv` then `venv` and skips any without pytest; on this checkout that is `venv/bin/python`. Then `venv/bin/python scripts/check_fork_drops.py --before F --fork-base H --after R`, where H is the fork↔upstream merge-base recorded in the summary table at the top of `FORK-REGISTRY.md` (`3ef6bbd201` as of 2026-11-27; re-verify it with `git merge-base --is-ancestor H F` and update the table if a sync changes it). Do not substitute B when B is not an ancestor of F. Record the interpreter, scanned commit count and exclusions. Review all findings and allowlist reasons. The checker's commit enumeration includes tree-adopt commits as "fork" commits, so expect upstream-authored symbol noise; allowlist reasons must say so. A timeout or subprocess error is not a pass. A non-UTF-8 diff byte now aborts the scan by design. Independently inspect merge-resolution, non-Python, submodule and inline behavior; the checker cannot scan an F→R tree diff directly.
+   Runtime is roughly quadratic in scanned commits; the measured figures live in the "Upgrade checklist" of `FORK-REGISTRY.md` §5. Run the full scan in the background with an explicit deadline, record elapsed time, and treat an unfinished or killed run as an unmet gate. For iteration, scan a bounded range first; the release gate still needs the full range.
 4. Run the same interpreter with `--seams-only --after R`, with the submodule checkout verified against R's gitlink.
 5. Derive test files from each feature's consumers and existing registry contracts. Run them through `scripts/run_tests.sh`, including `tests/gateway/test_switchui_contract.py`. Record exact selected files and results. Explicitly cover applicable memory and integration suites excluded by default discovery. Test plugin loading and affected I/O with isolated temporary Hermes state, not production credentials.
    Budget honestly for the full-suite scope: `scripts/run_tests.sh -j 6 --file-timeout 300` is the registry's checklist entry and can take hours. Agree its scope with Rohit before starting rather than discovering the cost mid-sync.
-6. Run `uv lock --check` when version/dependencies change; regenerate using `uv lock` if required. No new dependencies without approval. Investigate retry flakes and preserve runner exit codes. The known-failures parser is supplementary, never proof that tests ran completely.
+6. Version fields (`__version__` and `__release_date__` in `hermes_cli/__init__.py`, `version` in `pyproject.toml`): on conflict take upstream's values, so the merge matches upstream's manifests and `uv.lock`. The fork sets its own release version only in the `release` skill's version-bump step, never during the sync. Run `uv lock --check` when version/dependencies change; regenerate using `uv lock` if required. No new dependencies without approval. Investigate retry flakes and preserve runner exit codes. The known-failures parser is supplementary, never proof that tests ran completely.
 7. The registry's full upgrade checklist remains an additional release requirement; agree its execution with Rohit rather than silently replacing it with a partial run. Report unavailable host/credential checks as blocking or obtain a specific waiver.
-   The scanner's own runtime is not a substitute for the full-suite run: it inspects added symbols and log strings only, never imports, plugin loading, or runtime behavior.
+   A passing drop checker does not replace the full test suite: the checker only looks for added symbols and log strings, and never imports code, loads plugins or exercises runtime behavior.
 
 ### 5. Independent review and PR
 
 First review: inventory completeness, clean auto-merges, conflict resolutions and fork contracts. Second fresh review: final gate evidence and release readiness. Ask the designated Claude Orca reviewer at major decisions when Rohit supplies a tab; report actual reviewers/models used, not intended ones.
 
-Use fork-explicit REST PR creation/inspection where GraphQL fails. Obtain approval before push and merge. Require merge-commit or verified fast-forward integration: **never squash or rebase this sync**, since that can drop U's ancestry.
+Create the PR against the fork explicitly: `gh pr create --repo Interstellar-code/hermes-agent --base main --head sync/upstream-<label>`; if GraphQL fails, use REST: `gh api repos/Interstellar-code/hermes-agent/pulls -f base=main -f head=sync/upstream-<label> -f title=... -f body=...`. Obtain approval before push and merge. The repo allows squash and rebase merges, so merge only with `gh pr merge <n> --merge --repo Interstellar-code/hermes-agent`: **never squash or rebase this sync**, since that drops U's ancestry.
 
 Before opening the PR, predict which PR checks will be noisy or fail because of this topology: the graft's parents make the PR's merge-base..HEAD span tens of thousands of upstream commits, so contributor-authorship and supply-chain diff checks will see upstream commits. State them for Rohit with each waiver or fix; never silence them by squashing. This is a known consequence, not a defect in the repo.
 
 ### 6. Release and report
 
-Load `.claude/skills/release/SKILL.md`. Supply final verified SHA, upstream release, sync report, reviews and accepted risks. Do not treat the sync approval as publish approval.
+After the PR merges, bring local `main` up to date: `git fetch origin && git switch main && git merge --ff-only origin/main` (stop if it is not a fast-forward). Then load `.claude/skills/release/SKILL.md`. Supply final verified SHA, upstream release, sync report, reviews and accepted risks. Do not treat the sync approval as publish approval.
 
 Report: selected upstream release and commit, fork PR, registry changes, conflict/clean-merge dispositions, gate outcomes and exclusions, final fork SHA, release link if actually published, and actions remaining for Rohit. Never call an incomplete or waived sync unconditionally clean.
