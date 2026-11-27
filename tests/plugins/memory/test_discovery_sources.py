@@ -94,8 +94,8 @@ def test_registration_failure_warns_with_traceback_once(tmp_path, monkeypatch, c
         assert memory_plugins._load_provider_from_dir(provider) is None
     failures = [r for r in caplog.records if "register() failed for broken_registration" in r.message]
     assert len(failures) == 2
-    assert failures[0].exc_info is not None
-    assert failures[1].exc_info is None
+    assert failures[0].exc_info
+    assert not failures[1].exc_info
 
 
 def test_provider_registered_before_failure_is_retained(tmp_path, monkeypatch, caplog):

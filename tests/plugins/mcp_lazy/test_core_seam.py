@@ -34,22 +34,67 @@ def test_transform_tools_dispatches_with_the_agent_kwarg():
     assert "agent" in seen[0], f"agent kwarg not passed through: {sorted(seen[0])}"
 
 
-def test_build_api_request_fires_transform_tools_before_cache_decoration():
-    """The hook must fire where the tool list is final and BEFORE the prompt-cache plan.
+def test_build_api_request_fires_transform_tools_before_cache_decoration(monkeypatch):
+    from copy import deepcopy
+    from types import SimpleNamespace
 
-    Pre-0.21.3 this lived in ``chat_completion_helpers.build_api_kwargs``, which bound
-    ``tools_for_api = agent.tools`` itself. Upstream's decomposition made that a thin
-    wrapper that RECEIVES the tool list, and moved cache decoration into
-    ``_redecorate_prompt_cache_for_provider``, which runs first. Firing the hook after
-    that point would plan cache markers over one tool list and ship a different one, so
-    the seam moved to ``turn_api_request.build_api_request``.
-    """
-    from agent import turn_api_request as tar
+    from agent import conversation_loop, prompt_cache_clock, turn_api_request as tar
+    from hermes_cli import middleware, plugins
 
-    src = inspect.getsource(tar.build_api_request)
-    assert "transform_tools" in src, "build_api_request does not fire transform_tools"
-    assert src.index("transform_tools") < src.index("_redecorate_prompt_cache_for_provider("), \
-        "transform_tools must fire BEFORE the prompt-cache plan is built"
+    canonical = [{"type": "function", "function": {"name": "full_tool"}}]
+    original = deepcopy(canonical)
+    transformed = [{"type": "function", "function": {"name": "stub_tool"}}]
+    decorated = [{**transformed[0], "cache_control": {"type": "ephemeral"}}]
+    messages = [{"role": "user", "content": "hello"}]
+    events = []
+
+    def hook(name, **kwargs):
+        events.append(("hook", name, kwargs))
+        return [transformed]
+
+    def decorate(agent, api_messages, *, system_message, moa_prepared, tools_for_api):
+        events.append(("decorate", tools_for_api))
+        return api_messages, moa_prepared, decorated
+
+    def build_kwargs(api_messages, **kwargs):
+        events.append(("kwargs", api_messages, kwargs))
+        return {"messages": api_messages, "tools": kwargs.get("tools_for_api", canonical)}
+
+    agent = SimpleNamespace(
+        tools=canonical, _reset_stream_delivery_tracking=lambda: None,
+        _reapply_reasoning_echo_for_provider=lambda messages: None,
+        _build_api_kwargs=build_kwargs, api_mode="chat_completions",
+        _empty_content_retries=0, session_id="session", platform="test",
+        model="model", provider="provider", base_url="https://example.invalid",
+    )
+    monkeypatch.setattr(plugins, "invoke_hook", hook)
+    monkeypatch.setattr(conversation_loop, "_redecorate_prompt_cache_for_provider", decorate)
+    monkeypatch.setattr(tar, "cancel_prompt_cache_warming", lambda *args: None)
+    monkeypatch.setattr(tar, "strip_images_for_rejecting_model", lambda *args: None)
+    monkeypatch.setattr(tar, "observe_request_tools", lambda *args: None)
+    monkeypatch.setattr(tar, "sanitize_outbound_kwargs", lambda *args: None)
+    monkeypatch.setattr(tar, "_fire_pre_api_request_hook", lambda *args, **kwargs: None)
+    monkeypatch.setattr(tar, "env_var_enabled", lambda name: False)
+    monkeypatch.setattr(prompt_cache_clock, "record_attempt_sent", lambda *args: None)
+    monkeypatch.setattr(middleware, "apply_llm_request_middleware", lambda payload, **kwargs:
+                        SimpleNamespace(payload=payload, original_payload=dict(payload), trace=[]))
+
+    built = tar.build_api_request(
+        agent, api_messages=messages, _moa_prepared_request=None, tools_for_api=canonical,
+        system_message=None, messages=messages, original_user_message="hello",
+        approx_tokens=0, total_chars=5, retry_count=0, api_call_count=1,
+        api_request_id="request", api_start_time=0, effective_task_id="task", turn_id="turn",
+    )
+
+    assert events == [
+        ("hook", "transform_tools", {"tools": canonical, "agent": agent, "api_messages": messages}),
+        ("decorate", transformed),
+        ("kwargs", messages, {"tools_for_api": decorated}),
+    ]
+    assert built.tools_for_api == decorated
+    assert built.api_kwargs["tools"] == decorated
+    assert agent.tools is canonical
+    assert canonical == original
 
 
 def test_usage_observer_registry_exists():
