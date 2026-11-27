@@ -136,10 +136,7 @@ def commit_subject(sha: str) -> str:
 
 def extract_added(sha: str) -> tuple[dict[str, str], set[str]]:
     """Return ({symbol_name: kind}, {string}) added by this commit's diff."""
-    diff = subprocess.run(
-        ["git", "show", "--unified=0", "--no-color", sha],
-        cwd=REPO, capture_output=True, text=True,
-    ).stdout
+    diff = git("show", "--unified=0", "--no-color", sha)
     symbols: dict[str, str] = {}
     strings: set[str] = set()
     current_file = None

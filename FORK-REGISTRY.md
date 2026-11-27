@@ -282,8 +282,10 @@ longer exist anywhere in `--after` (default `HEAD`). Exit 1 lists drops; allowli
 (renames, sunsets, convergence) in `scripts/fork_drops_allowlist.txt` with a reason. Use `--seams-only`
 to verify that pinned fork-only core seams still exist (with `--after <worktree>` to check an uncommitted tree).
 
+**Scanner inspection errors — 2026-11-27:** `extract_added()` now uses the checked `git()` helper, so a failed `git show` raises instead of silently contributing no candidates. Covered by `tests/scripts/test_check_fork_drops.py::test_failed_commit_inspection_raises`. This does not add merge-resolution or non-Python coverage; those still require independent review. Provenance: pending commit (not yet committed).
+
 **Upgrade checklist (run all three before merging an upgrade).**
-1. *Missing-parts check* — `scripts/check_fork_drops.py` (above). Takes ~15 min.
+1. *Missing-parts check* — `scripts/check_fork_drops.py` (above). Runtime is **roughly quadratic** in scanned commits: measured 2026-11-27 at 0.4 s for 3 commits, 21 s for 25, 141 s for 75; the 425-commit `3ef6bbd201..HEAD` range did not finish in 30 minutes. The previous "~15 min" claim was stale. Run it in the background with a deadline and treat an unfinished run as an unmet gate.
 2. *Client contract* — `tests/gateway/test_switchui_contract.py` pins every SSE event, field and
    capability hermes-switchui reads, each citing the client line that reads it. A red test means the
    gateway stopped sending something the UI depends on.

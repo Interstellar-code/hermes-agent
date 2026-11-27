@@ -80,3 +80,17 @@ def test_pinned_seams_present_in_worktree():
     r = subprocess.run([sys.executable, str(SCRIPT), "--seams-only", "--after", "WORKTREE"],
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_failed_commit_inspection_raises(tmp_path):
+    import runpy
+
+    import pytest
+
+    scanner = runpy.run_path(str(SCRIPT))
+    repo, _, _, _ = _make_repo(tmp_path)
+    extract_added = scanner["extract_added"]
+    extract_added.__globals__["REPO"] = repo
+
+    with pytest.raises(RuntimeError, match="git show .* failed:"):
+        extract_added("nonexistent-commit")
