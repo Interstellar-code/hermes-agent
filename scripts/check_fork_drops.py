@@ -104,7 +104,7 @@ def missing_seams(after: str) -> list[tuple[str, str, str]]:
             # worktree (ignores --after). Upgrade to `git -C sub grep <gitlink-sha>` if needed.
             cwd, path, ref = REPO / SUBMODULE_PREFIX.rstrip("/"), path[len(SUBMODULE_PREFIX):], []
         r = subprocess.run(["git", "grep", "-q", "-F", text, *ref, "--", path],
-                           cwd=cwd, capture_output=True, text=True)
+                           cwd=cwd, capture_output=True, text=True, check=False)
         if r.returncode not in (0, 1):
             raise RuntimeError(f"git grep failed: {r.stderr.strip()}")
         if r.returncode == 1:
@@ -113,7 +113,7 @@ def missing_seams(after: str) -> list[tuple[str, str, str]]:
 
 
 def git(*args: str) -> str:
-    r = subprocess.run(["git", *args], cwd=REPO, capture_output=True, text=True, encoding="utf-8")
+    r = subprocess.run(["git", *args], cwd=REPO, capture_output=True, text=True, encoding="utf-8", check=False)
     if r.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {r.stderr.strip()}")
     return r.stdout
@@ -136,18 +136,33 @@ def commit_subject(sha: str) -> str:
 
 def extract_added(sha: str) -> tuple[dict[str, str], set[str]]:
     """Return ({symbol_name: kind}, {string}) added by this commit's diff."""
-    diff = git("show", "--unified=0", "--no-color", sha)
+    diff = git("-c", "diff.noprefix=false", "show", "--unified=0", "--no-color", "--no-ext-diff", sha)
     symbols: dict[str, str] = {}
     strings: set[str] = set()
     current_file = None
     included = False
+    in_hunk = False
     for line in diff.splitlines():
         if line.startswith("diff --git "):
-            parts = line.split(" b/", 1)
-            current_file = parts[1] if len(parts) == 2 else None
+            included = False
+            in_hunk = False
+            continue
+        if line.startswith("@@ "):
+            in_hunk = True
+            continue
+        if not in_hunk and line.startswith("+++ "):
+            raw = line[4:].removesuffix("\t")
+            if raw.startswith('"'):
+                # Git's C quoting is byte-based (including octal UTF-8 and literal quotes).
+                escapes = {ord(k): bytes([v]) for k, v in zip('abtnvfr"\\', (7, 8, 9, 10, 11, 12, 13, 34, 92))}
+                path_bytes = re.sub(rb'\\([0-7]{1,3}|[abtnvfr"\\])',
+                                    lambda m: bytes([int(m[1], 8)]) if m[1][:1].isdigit() else escapes[m[1][0]],
+                                    raw[1:-1].encode("utf-8"))
+                raw = path_bytes.decode("utf-8", "surrogateescape")
+            current_file = raw[2:] if raw.startswith("b/") else None
             included = bool(current_file) and not is_excluded(current_file)
             continue
-        if not included or not line.startswith("+") or line.startswith("+++"):
+        if not in_hunk or not included or not line.startswith("+"):
             continue
         content = line[1:].lstrip()
         m = DEF_LINE_RE.match(content)
@@ -162,46 +177,224 @@ def extract_added(sha: str) -> tuple[dict[str, str], set[str]]:
     return symbols, strings
 
 
-def defined_at(ref: str, name: str, kind: str, _cache: dict = {}) -> bool:
-    key = (ref, name, kind)
-    if key in _cache:
-        return _cache[key]
-    if kind == "def":
-        pattern = rf"(^|[^A-Za-z0-9_])(async[[:space:]]+def|def|class)[[:space:]]+{name}[[:space:]]*[(:]"
-    else:
-        pattern = rf"(^|[^A-Za-z0-9_]){name}[[:space:]]*="
-    r = subprocess.run(
-        ["git", "grep", "-I", "-n", "-E", pattern, ref, "--", "*.py"],
-        cwd=REPO, capture_output=True, text=True,
+# Constant-size superset of every per-name symbol pattern below. Git decides
+# eligibility (-I, diff drivers/attributes via the commit path); Python only
+# buckets blobs by identifier tokens and never judges syntax.
+BROAD_SYMBOL_PATTERN = (
+    r"(^|[^A-Za-z0-9_])((async[[:space:]]+def|def|class)[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*[(:]"
+    r"|[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=)"
+)
+TOKEN_RE = re.compile(rb"[A-Za-z_][A-Za-z0-9_]*")
+NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+EXCLUDED_PREFIXES_B = tuple(p.encode() for p in EXCLUDED_PREFIXES)
+VERIFY_BATCH = 256  # blob ids per verification argv (~10 KB)
+READ_CHUNK = 1 << 20
+
+
+def _git_bytes(args: list[str], ok: tuple[int, ...] = (0,)) -> bytes:
+    """Run git, fail closed on unexpected status OR any stderr diagnostic.
+
+    Git can report an unreadable object on stderr and carry on as a nonmatch,
+    so exit status alone is not enough.
+    """
+    r = subprocess.run(["git", *args], cwd=REPO, capture_output=True, check=False)
+    if r.returncode not in ok or r.stderr.strip():
+        command = "grep" if "grep" in args else args[0]
+        raise RuntimeError(f"git {command} failed: {r.stderr.decode('utf-8', 'replace').strip()}")
+    return r.stdout
+
+
+def _grep_records(out: bytes):
+    """Yield (path, content) from `git grep -n -z` output: path NUL line NUL content LF."""
+    pos = 0
+    while pos < len(out):
+        i = out.find(b"\0", pos)
+        j = out.find(b"\0", i + 1) if i >= 0 else -1
+        k = out.find(b"\n", j + 1) if j >= 0 else -1
+        if k < 0 or not out[i + 1:j].isdigit():
+            raise RuntimeError("git grep failed: malformed output framing")
+        yield out[pos:i], out[j + 1:k]
+        pos = k + 1
+
+
+def _ls_tree(commit: str) -> dict[bytes, tuple[bytes, str]]:
+    """{raw path: (mode, blob id)} for every non-tree entry of the commit."""
+    out = _git_bytes(["ls-tree", "-r", "-z", "--full-tree", commit])
+    tree: dict[bytes, tuple[bytes, str]] = {}
+    if out and not out.endswith(b"\0"):
+        raise RuntimeError("git ls-tree failed: truncated output")
+    for entry in out.split(b"\0")[:-1]:
+        meta, path = entry.split(b"\t", 1)
+        mode, _, oid = meta.split(b" ")
+        tree[path] = (mode, oid.decode("ascii"))
+    return tree
+
+
+def _symbol_matches(commit: str, tree: dict[bytes, tuple[bytes, str]], symbols: dict[str, str]) -> set[str]:
+    """Exact original Git ERE per name, run only on blobs the broad scan tied to that name."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    for name in symbols:
+        if not NAME_RE.fullmatch(name):
+            raise ValueError(f"unsupported symbol name: {name!r}")
+    wanted = {name.encode(): name for name in symbols}
+    broad = _git_bytes(
+        ["-c", "grep.heading=false", "-c", "grep.break=false", "grep", "-I", "-n", "-z", "--no-color", "--no-column", "--full-name", "--no-textconv",
+         "--threads=1", "-E", "-e", BROAD_SYMBOL_PATTERN, commit, "--", "*.py"],
+        ok=(0, 1),
     )
-    found = False
-    if r.returncode == 0:
-        for line in r.stdout.splitlines():
-            parts = line.split(":", 3)
-            if len(parts) < 2:
-                continue
-            path = parts[1]
-            if not any(path.startswith(p) or f"/{p}" in path for p in EXCLUDED_PREFIXES):
-                found = True
-                break
-    elif r.returncode not in (0, 1):
-        raise RuntimeError(f"git grep failed: {r.stderr.strip()}")
-    _cache[key] = found
+    prefix = commit.encode() + b":"
+    # name -> {blob id: some path with a broad hit is eligible}. Excluded-path hits
+    # stay in the bucket (their exact output must still decode strictly) but never count.
+    buckets: dict[str, dict[str, bool]] = {}
+    for named_path, content in _grep_records(broad):
+        if not named_path.startswith(prefix) or named_path[len(prefix):] not in tree:
+            raise RuntimeError("git grep failed: unexpected path in output")
+        path = named_path[len(prefix):]
+        eligible = not any(path.startswith(p) or b"/" + p in path for p in EXCLUDED_PREFIXES_B)
+        oid = tree[path][1]
+        for token in set(TOKEN_RE.findall(content)):
+            name = wanted.get(token)
+            if name is not None:
+                blobs = buckets.setdefault(name, {})
+                blobs[oid] = blobs.get(oid, False) or eligible
+
+    def verify(job: tuple[str, list[str]]) -> tuple[str, set[str]]:
+        name, batch = job
+        if symbols[name] == "def":
+            pattern = rf"(^|[^A-Za-z0-9_])(async[[:space:]]+def|def|class)[[:space:]]+{name}[[:space:]]*[(:]"
+        else:
+            pattern = rf"(^|[^A-Za-z0-9_]){name}[[:space:]]*="
+        out = _git_bytes(
+            ["-c", "grep.heading=false", "-c", "grep.break=false", "grep", "-a", "-n", "-z", "--no-color", "--no-column", "--threads=1", "-E", "-e", pattern, *batch],
+            ok=(0, 1),
+        )
+        hits = set()
+        for blob, content in _grep_records(out):
+            content.decode("utf-8")  # strict, as before: invalid bytes on an exact match fail
+            if blob.decode("ascii") not in batch:
+                raise RuntimeError("git grep failed: unexpected blob in output")
+            hits.add(blob.decode("ascii"))
+        return name, hits
+
+    jobs = ((name, batch) for name, blobs in buckets.items()
+            for ids in [list(blobs)]
+            for batch in (ids[i:i + VERIFY_BATCH] for i in range(0, len(ids), VERIFY_BATCH)))
+    found: set[str] = set()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        # Limit queued futures as well as workers; executor.map eagerly consumes inputs.
+        from itertools import islice
+        while batch_jobs := list(islice(jobs, 32)):
+            for name, hits in pool.map(verify, batch_jobs):
+                if any(buckets[name][oid] for oid in hits):
+                    found.add(name)
     return found
 
 
-def present_at(ref: str, text: str, _cache: dict = {}) -> bool:
-    key = (ref, text)
-    if key in _cache:
-        return _cache[key]
-    r = subprocess.run(
-        ["git", "grep", "-q", "-F", text, ref], cwd=REPO, capture_output=True, text=True
-    )
-    if r.returncode not in (0, 1):
-        raise RuntimeError(f"git grep failed: {r.stderr.strip()}")
-    found = r.returncode == 0
-    _cache[key] = found
+def _literal_regex(literals: set[bytes]) -> re.Pattern[bytes]:
+    """Longest-first escaped literal union; content is never interpreted as regex."""
+    return re.compile(b"|".join(re.escape(s) for s in sorted(literals, key=lambda s: (-len(s), s))))
+
+
+def _scan_blobs(oids: list[str], literals: set[bytes]) -> set[bytes]:
+    """Read framed blobs sequentially; scan bounded escaped unions over overlapping chunks."""
+    import tempfile
+
+    ordered = sorted(literals)
+    pending = [set(ordered[i:i + 256]) for i in range(0, len(ordered), 256)]
+    regexes = [_literal_regex(batch) for batch in pending]
+    keep = max(map(len, literals)) - 1
+    found: set[bytes] = set()
+
+    def scan(buf: bytes) -> None:
+        for i, batch in enumerate(pending):
+            pos = 0
+            while batch and (m := regexes[i].search(buf, pos)) is not None:
+                lit = m.group()
+                found.add(lit)
+                batch.remove(lit)
+                # Restart at this offset to catch other literals beginning here;
+                # later starts still include all overlaps. Retiring immediately
+                # prevents repeated hits in large or highly repetitive blobs.
+                pos = m.start()
+                if batch:
+                    regexes[i] = _literal_regex(batch)
+
+    with tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(["git", "cat-file", "--batch"], cwd=REPO,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err)
+        assert proc.stdin is not None and proc.stdout is not None
+        source, sink = proc.stdout, proc.stdin
+        try:
+            for oid in oids:
+                sink.write(oid.encode("ascii") + b"\n")
+                sink.flush()
+                header = source.readline(256)
+                parts = header[:-1].split(b" ")
+                if (not header.endswith(b"\n") or len(parts) != 3 or parts[0] != oid.encode()
+                        or parts[1] != b"blob" or not parts[2].isdigit()):
+                    raise RuntimeError(f"git cat-file failed: unexpected header {header!r}")
+                remaining, tail = int(parts[2]), b""
+                while remaining:
+                    chunk = source.read(min(remaining, READ_CHUNK))
+                    if not chunk:
+                        raise RuntimeError(f"git cat-file failed: truncated blob {oid}")
+                    remaining -= len(chunk)
+                    buf = tail + chunk
+                    scan(buf)
+                    tail = buf[-keep:] if keep else b""
+                if source.read(1) != b"\n":
+                    raise RuntimeError(f"git cat-file failed: bad framing after blob {oid}")
+            sink.close()
+            if source.read(1) != b"":
+                raise RuntimeError("git cat-file failed: unexpected trailing output")
+        except BaseException:
+            try:
+                proc.kill()
+            except OSError:
+                pass  # The child may already have exited.
+            raise
+        finally:
+            # Never let a secondary pipe close failure mask the primary error or
+            # prevent reaping the child (notably after a broken pipe).
+            active_error = sys.exc_info()[0] is not None
+            close_error = None
+            for stream in (source, sink):
+                try:
+                    stream.close()
+                except OSError as exc:
+                    if close_error is None:
+                        close_error = exc
+            proc.wait()
+            if close_error is not None and not active_error:
+                raise close_error
+        diagnostics = err.read().strip()
+        if proc.returncode != 0 or diagnostics:
+            raise RuntimeError(f"git cat-file failed: {diagnostics.decode('utf-8', 'replace')}")
     return found
+
+
+def _string_matches(tree: dict[bytes, tuple[bytes, str]], strings: set[str]) -> set[str]:
+    """Fixed-string presence in any regular-file blob (binary included), like `git grep -q -F`."""
+    parts_of: dict[str, list[bytes]] = {}
+    for text in strings:
+        # Git -F treats newlines as pattern separators (OR); a NUL or empty part has no safe equivalent.
+        parts = text.encode("utf-8").split(b"\n")
+        if any(not p or b"\0" in p for p in parts):
+            raise ValueError(f"unsupported fixed string: {text!r}")
+        parts_of[text] = parts
+    literals = {p for parts in parts_of.values() for p in parts}
+    oids = list(dict.fromkeys(oid for mode, oid in tree.values() if mode in (b"100644", b"100755")))
+    seen = _scan_blobs(oids, literals)
+    return {text for text, parts in parts_of.items() if any(p in seen for p in parts)}
+def snapshot_matches(ref: str, symbols: dict[str, str], strings: set[str]) -> tuple[set[str], set[str]]:
+    """Broad path-aware Git scan, narrowed exact verification, streaming byte literals."""
+    commit = git("rev-parse", "--verify", f"{ref}^{{commit}}").strip()
+    if not symbols and not strings:
+        return set(), set()
+    tree = _ls_tree(commit)
+    return (_symbol_matches(commit, tree, symbols) if symbols else set(),
+            _string_matches(tree, strings) if strings else set())
 
 
 def load_allowlist(path: Path) -> set[str]:
@@ -216,6 +409,8 @@ def load_allowlist(path: Path) -> set[str]:
 
 
 def find_drops(before: str, after: str, fork_base: str) -> dict[str, dict]:
+    before = git("rev-parse", "--verify", f"{before}^{{commit}}").strip()
+    after = git("rev-parse", "--verify", f"{after}^{{commit}}").strip()
     commits = fork_commits(fork_base, before)
     per_commit_symbols: dict[str, dict[str, str]] = {}
     per_commit_strings: dict[str, set[str]] = {}
@@ -228,13 +423,12 @@ def find_drops(before: str, after: str, fork_base: str) -> dict[str, dict]:
         all_symbols.update(symbols)
         all_strings.update(strings)
 
-    dropped_symbols = {
-        name for name, kind in all_symbols.items()
-        if defined_at(before, name, kind) and not defined_at(after, name, kind)
-    }
-    dropped_strings = {
-        s for s in all_strings if present_at(before, s) and not present_at(after, s)
-    }
+    before_symbols, before_strings = snapshot_matches(before, all_symbols, all_strings)
+    after_symbols, after_strings = snapshot_matches(
+        after, {name: all_symbols[name] for name in before_symbols}, before_strings
+    )
+    dropped_symbols = before_symbols - after_symbols
+    dropped_strings = before_strings - after_strings
 
     report: dict[str, dict] = {}
     for sha in commits:
@@ -272,17 +466,14 @@ def main() -> int:
         if not seams:
             print(f"All {len(SEAMS)} pinned fork seams present.")
         return 1 if seams else 0
-
     report = find_drops(args.before, args.after, args.fork_base)
     allowed = load_allowlist(args.allowlist)
-
     unexplained: dict[str, dict] = {}
     for sha, data in report.items():
         syms = [n for n in data["symbols"] if n not in allowed]
         strs = [s for s in data["strings"] if s not in allowed]
         if syms or strs:
             unexplained[sha] = {"subject": data["subject"], "symbols": syms, "strings": strs}
-
     if args.json:
         print(json.dumps({"drops": unexplained, "missing_seams": seams}, indent=2))
     else:

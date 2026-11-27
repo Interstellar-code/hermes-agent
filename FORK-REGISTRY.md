@@ -6,17 +6,22 @@ same commit** as any divergence-touching change. Git history remains the source 
 is a **claims ledger with provenance** — every entry carries implementing SHAs and a last-verified
 stamp. An entry without a SHA is a rumor, not a claim.
 
-**v0.23.4 integration in progress (2026-11-27).** The anchors and dispositions below
-are historical v0.21.3 evidence, not verification against the new upstream tree. Fork
-main before integration was `1197aa85317ba0cb92ff9a2615a6320a26ced788`; the prior
-content-integrated tree is `345cd2b057a452236de401d3534b8502a7465e8d`. Target upstream
-is `8fc0374447313e276f6b9a2764bfc750190c966a`. The fork's memory gitlink at that main
-is `b00c98f328e9060debf2421630d3d9453635766e`, not the historical pin below. The
-fork also owns `plugins/system-one-router/` and subsequent workflow-engine, memory,
-session-anchor and SwitchUI project-map changes absent from the historical inventory.
-The fork retains its Langfuse plugin and its telemetry fail-safe rather than discarding
-the contract with upstream's migration to an external plugin. Compatibility and all
-preservation gates remain unverified until the integration is reconciled and tested.
+**v0.23.4 integration HOLD (2026-11-27).** Fork main before integration was
+`1197aa85317ba0cb92ff9a2615a6320a26ced788`; prior content-integrated tree
+`345cd2b057a452236de401d3534b8502a7465e8d`; target upstream
+`8fc0374447313e276f6b9a2764bfc750190c966a`; merge R
+`89990e5b1cb929bc3af4fad537133aeb5e5c6dda` (parents `f3dcce0a08176c1d3e93ffa98bdf8c66d07672f5` and U). The memory gitlink at F is
+`b00c98f328e9060debf2421630d3d9453635766e`. Existing feature/replay inventory is
+historical, not a complete semantic audit against R.
+
+The `agent_id` HTTP projection and parent-filtered pinned backfill regressions found
+in R were corrected in the uncommitted working tree. The focused
+`tests/gateway/test_agent_id_propagation.py` passes (12 tests). This does not change R.
+The full fork-drop scan completed with exit 1 and 4,088 findings; adoption noise and
+fork contracts remain partially dispositioned. Full suite and host/credential checks
+are incomplete. Rohit approved adopting the claim-based release architecture,
+retiring obsolete bump/lock tests, follow-up commits, and contract-derived checks
+instead of the full suite. Host/credential checks and publication remain unapproved.
 
 **v0.23.4 reconciliation decisions.** The pre-existing browser-control and artifact
 HTTP APIs were retired upstream and their retirement was approved for this sync; current
@@ -35,7 +40,7 @@ configuration therefore causes full cron initialization skip unless configured o
 explicit cron tools can be unavailable. The gitlink remains unchanged. A focused test
 with an explicitly configured passive-cron policy passes; that does not prove the default.
 
-**Verification anchors** — re-stamped **2026-09-19** against **v0.21.3**, the current integration target. Read-only.
+**Historical verification anchors** — last checked against v0.21.3 on 2026-09-19; not the v0.23.4 integration baseline.
 
 | Anchor | Value |
 |---|---|
@@ -314,7 +319,7 @@ to verify that pinned fork-only core seams still exist (with `--after <worktree>
 **Scanner inspection errors — 2026-11-27:** `extract_added()` now uses the checked `git()` helper, so a failed `git show` raises instead of silently contributing no candidates. Covered by `tests/scripts/test_check_fork_drops.py::test_failed_commit_inspection_raises`. This does not add merge-resolution or non-Python coverage; those still require independent review. Provenance: pending commit (not yet committed).
 
 **Upgrade checklist (run all three before merging an upgrade).**
-1. *Missing-parts check* — `scripts/check_fork_drops.py` (above). Runtime is **roughly quadratic** in scanned commits: measured 2026-11-27 at 0.4 s for 3 commits, 21 s for 25, 141 s for 75; the 425-commit `3ef6bbd201..HEAD` range did not finish in 30 minutes. The previous "~15 min" claim was stale. Run it in the background with a deadline and treat an unfinished run as an unmet gate.
+1. *Missing-parts check* — `scripts/check_fork_drops.py` (above). Two one-hour timeouts established that repeated tree grep was not a viable full-range gate. Snapshot inspection resolves immutable commits, performs one constant-size, path/attribute-aware Git symbol scan, then verifies each candidate's original ERE only against its narrowed blob bucket. Literals stream through regular-file blobs (including binary and excluded paths), using bounded escaped Python byte-regex unions and overlapping chunk windows. Matched literals retire immediately, but all object frames are still read and checked. Raw NUL path framing avoids quoted-path/colon ambiguity; malformed objects, partial reads and Git diagnostics fail closed. Candidate attribution and before/after subtraction are unchanged. **Unverified:** no new timings/full scan yet; compare small fixed ranges and scaled synthetic literals with the previous implementation before another deadline-bound full-range run. Remaining costs: candidate-dependent exact Git subprocesses, broad-hit output/path/blob incidence memory, and regex work proportional to the number of pending 256-literal batches; this is not a linear-time automaton. Inherited locale and Git binary/diff-driver semantics remain authoritative. Candidate extraction still excludes merges, non-Python changes and the registered submodule; submodule seams still inspect their checked-out worktree. An unfinished run remains an unmet gate.
 2. *Client contract* — `tests/gateway/test_switchui_contract.py` pins every SSE event, field and
    capability hermes-switchui reads, each citing the client line that reads it. A red test means the
    gateway stopped sending something the UI depends on.

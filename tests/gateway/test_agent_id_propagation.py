@@ -90,6 +90,18 @@ class TestParentSessionIdFilter:
         assert db.sessions.list_sessions(SessionQuery(parent_session_id=SessionId("unrelated-root")), SessionWindow(limit=None)) == ()
 
 
+    def test_parent_filter_does_not_backfill_unrelated_pinned_sessions(self, db):
+        seed_session(db, "parent-1", "cli")
+        seed_session(db, "child-a", "cli", parent_session_id="parent-1", pinned=True)
+        seed_session(db, "other-parent", "cli")
+        seed_session(db, "other-child", "cli", parent_session_id="other-parent", pinned=True)
+
+        entries = db.sessions.list_sessions(
+            SessionQuery(parent_session_id=SessionId("parent-1"), include_pinned=True), SessionWindow(limit=1))
+
+        assert {entry.session.session_id for entry in entries} == {"child-a"}
+
+
 class TestSessionResponse:
     def test_session_response_includes_agent_id(self):
         from gateway.platforms.api_server import APIServerAdapter

@@ -1399,7 +1399,7 @@ def list_sessions_rich(
             session_key=session_key, exclude_sources=exclude_sources, cwd_prefix=cwd_prefix,
             min_message_count=min_message_count, archived_only=False, include_archived=True,
             include_subagents=include_subagents, local_created_sources=local_created_sources,
-            workspace_key=workspace_key,
+            workspace_key=workspace_key, parent_session_id=parent_session_id,
         )
         if not include_hidden and not archived_only:
             pinned_clauses.append("s.hidden = 0")
