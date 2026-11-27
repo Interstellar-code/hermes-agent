@@ -80,6 +80,37 @@ def _write_provider_dir(root: Path, name: str) -> Path:
     return provider
 
 
+def test_registration_failure_warns_with_traceback_once(tmp_path, monkeypatch, caplog):
+    import logging
+
+    provider = tmp_path / "broken_registration"
+    provider.mkdir()
+    (provider / "__init__.py").write_text(
+        "def register(ctx):\n    raise RuntimeError('registration failed')\n", encoding="utf-8")
+    monkeypatch.setattr(memory_plugins, "_MEMORY_PLUGINS_DIR", tmp_path)
+    monkeypatch.setattr(memory_plugins, "_REGISTER_FAIL_LOGGED", set())
+    with caplog.at_level(logging.WARNING, logger="plugins.memory"):
+        assert memory_plugins._load_provider_from_dir(provider) is None
+        assert memory_plugins._load_provider_from_dir(provider) is None
+    failures = [r for r in caplog.records if "register() failed for broken_registration" in r.message]
+    assert len(failures) == 2
+    assert failures[0].exc_info is not None
+    assert failures[1].exc_info is None
+
+
+def test_provider_registered_before_failure_is_retained(tmp_path, monkeypatch, caplog):
+    import logging
+
+    provider = _write_provider_dir(tmp_path, "registered_before_failure")
+    with (provider / "__init__.py").open("a", encoding="utf-8") as file:
+        file.write("    raise RuntimeError('late failure')\n")
+    monkeypatch.setattr(memory_plugins, "_MEMORY_PLUGINS_DIR", tmp_path)
+    with caplog.at_level(logging.WARNING, logger="plugins.memory"):
+        result = memory_plugins._load_provider_from_dir(provider)
+    assert result is not None and result.name == "registered_before_failure"
+    assert "using the registered provider" in caplog.text
+
+
 # ---------------------------------------------------------------------------
 # Project-local providers
 # ---------------------------------------------------------------------------
@@ -109,12 +140,12 @@ def test_bundled_still_wins_over_project(tmp_path, monkeypatch):
     PluginManager's later-wins order. A provider is activated by name, so a
     directory dropped into the working tree must not be able to shadow a
     shipped one and silently redirect the agent's memory."""
-    _write_provider_dir(tmp_path / ".hermes" / "plugins", "honcho")
+    _write_provider_dir(tmp_path / ".hermes" / "plugins", "byterover")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HERMES_ENABLE_PROJECT_PLUGINS", "1")
 
-    resolved = memory_plugins.find_provider_dir("honcho")
-    assert resolved == Path(memory_plugins.__file__).parent / "honcho"
+    resolved = memory_plugins.find_provider_dir("byterover")
+    assert resolved == Path(memory_plugins.__file__).parent / "byterover"
 
 
 # ---------------------------------------------------------------------------
@@ -219,3 +250,39 @@ def test_activation_is_not_gated_on_plugins_enabled(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
 
     assert memory_plugins.load_memory_provider("gatedmem") is not None
+
+
+def test_provider_registered_past_the_first_8kb_is_discovered(tmp_path, monkeypatch):
+    """A long module docstring must not push the registration out of discovery's view."""
+    provider = tmp_path / "plugins" / "longdoc"
+    provider.mkdir(parents=True)
+    docstring = '"""' + "Plain prose about storage.\n" * 400 + '"""\n'  # ~10.8 KB, no contract tokens
+    (provider / "__init__.py").write_text(docstring + PROVIDER_SOURCE.format(name="longdoc"), encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    assert "longdoc" in memory_plugins.list_memory_provider_names()
+    assert memory_plugins.find_provider_dir("longdoc") == provider
+
+
+def test_unreadable_user_plugin_does_not_abort_memory_discovery(tmp_path, monkeypatch):
+    """One mode-000 / ACL-denied ``$HERMES_HOME/plugins/<x>`` must not hide the bundled
+    providers or its readable siblings from the dashboard / ``hermes memory`` pickers (#111804)."""
+    plugins_root = tmp_path / "plugins"
+    _write_provider_dir(plugins_root, "goodmem")
+    denied = plugins_root / "denied"
+    denied.mkdir()
+    (denied / "__init__.py").write_text("", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    real_stat = Path.stat  # chmod 000 does not bite as root; fail the child's stat instead
+
+    def stat(self, *args, **kwargs):
+        if self.parent == denied:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+
+    names = memory_plugins.list_memory_provider_names()
+    assert "goodmem" in names
+    assert "denied" not in names
+    assert memory_plugins.find_provider_dir("denied") is None

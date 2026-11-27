@@ -10,7 +10,6 @@ import sqlite3
 
 import pytest
 
-import hermes_state
 from hermes_state import SessionDB
 
 # Columns the current SCHEMA_SQL declares that older profile DBs lack. Mirrors
@@ -21,7 +20,8 @@ DRIFTED_COLUMNS = ("display_name", "archived", "origin_json", "expiry_finalized"
 def _make_db(tmp_path, drop=DRIFTED_COLUMNS):
     path = tmp_path / "state.db"
     db = SessionDB(db_path=path)
-    session_id = db.create_session("old-session", "api_server")
+    session_id = "old-session"
+    db.create_session(session_id, "api_server")
     db.close()
     if drop:
         conn = sqlite3.connect(str(path))
@@ -32,10 +32,6 @@ def _make_db(tmp_path, drop=DRIFTED_COLUMNS):
     return path, session_id
 
 
-@pytest.fixture(autouse=True)
-def _fresh_drift_guard(monkeypatch):
-    """The reconcile is one-shot per path per process; isolate per test."""
-    monkeypatch.setattr(hermes_state, "_drift_checked_paths", set())
 
 
 def _live_columns(path):
@@ -89,22 +85,17 @@ def test_current_db_is_never_opened_writable(tmp_path):
     assert [r["id"] for r in rows] == [session_id]
 
 
-def test_unwritable_drifted_db_degrades_instead_of_raising(tmp_path):
-    """If the reconcile can't take the write lock we give up quietly and the
-    caller degrades exactly as it does today — no exception out of __init__."""
-    path, _ = _make_db(tmp_path)
-    path.chmod(0o444)
-    try:
-        db = SessionDB(db_path=path, read_only=True)
-        db.close()
-    finally:
-        path.chmod(0o644)
+def test_refused_drift_reconcile_preserves_database(tmp_path, monkeypatch):
+    """A denied safe reconciliation surfaces its typed refusal without changing history."""
+    from persistence.core.errors import DeclarativeDrift
+    from persistence.sqlite.admin import _reconcile
 
+    path, _ = _make_db(tmp_path)
+    before = path.read_bytes()
+    def refuse(_path):
+        raise DeclarativeDrift("gateway owns store", owned=True)
+    monkeypatch.setattr(_reconcile, "reconcile_drift_for_browse", refuse)
+    with pytest.raises(DeclarativeDrift, match="gateway owns store"):
+        SessionDB(db_path=path, read_only=True)
+    assert path.read_bytes() == before
     assert not (set(DRIFTED_COLUMNS) & _live_columns(path))
-
-
-def test_reconcile_is_attempted_once_per_path(tmp_path):
-    """A drifted DB we couldn't fix must not be re-probed on every poll."""
-    path, _ = _make_db(tmp_path)
-    SessionDB(db_path=path, read_only=True).close()
-    assert str(path) in hermes_state._drift_checked_paths

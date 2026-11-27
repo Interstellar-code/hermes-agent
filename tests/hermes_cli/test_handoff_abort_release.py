@@ -28,25 +28,25 @@ class _Mixin(CLICommandsMixin):
 
 def test_release_pending_handoff_is_pending_scoped():
     db = MagicMock()
-    _Mixin(db)._release_pending_handoff("abandoned")
+    _Mixin(db)._handoff_fail_pending("abandoned")
     db.fail_handoff.assert_called_once_with(
         "sess-abort-1", "abandoned", only_states=("pending",))
 
 
-def test_release_falls_back_when_db_lacks_only_states():
-    """Mixed install: legacy SessionDB without the keyword still gets cleared."""
+def test_release_never_retries_without_pending_guard():
+    """A mixed or failing writer must never get an unconditional handoff failure."""
     db = MagicMock()
-    db.fail_handoff.side_effect = [TypeError("unexpected keyword 'only_states'"), True]
-    _Mixin(db)._release_pending_handoff("abandoned")
-    assert db.fail_handoff.call_count == 2
-    assert db.fail_handoff.call_args_list[1].args == ("sess-abort-1", "abandoned")
+    db.fail_handoff.side_effect = TypeError("unexpected keyword 'only_states'")
+    with pytest.raises(TypeError):
+        _Mixin(db)._handoff_fail_pending("abandoned")
+    assert db.fail_handoff.call_count == 1
 
 
-def test_release_swallows_db_errors():
-    """Teardown path: a dead DB must not mask the original KeyboardInterrupt."""
+def test_release_reports_db_errors():
     db = MagicMock()
     db.fail_handoff.side_effect = RuntimeError("db gone")
-    _Mixin(db)._release_pending_handoff("abandoned")  # must not raise
+    with pytest.raises(RuntimeError):
+        _Mixin(db)._handoff_fail_pending("abandoned")
 
 
 def test_ctrl_c_during_wait_releases_then_reraises(monkeypatch):
@@ -57,7 +57,7 @@ def test_ctrl_c_during_wait_releases_then_reraises(monkeypatch):
 
     monkeypatch.setattr(_Mixin, "_handoff_validate_target",
                         lambda self, p: SimpleNamespace(name="home-1"))
-    monkeypatch.setattr(_Mixin, "_handoff_prepare_session", lambda self: "my-session")
+    monkeypatch.setattr(_Mixin, "_handoff_prepare_session", lambda self, store=None: "my-session")
     monkeypatch.setattr(_Mixin, "_handoff_wait",
                         lambda self, *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
 
@@ -77,7 +77,7 @@ def test_normal_completion_does_not_release(monkeypatch):
 
     monkeypatch.setattr(_Mixin, "_handoff_validate_target",
                         lambda self, p: SimpleNamespace(name="home-1"))
-    monkeypatch.setattr(_Mixin, "_handoff_prepare_session", lambda self: "my-session")
+    monkeypatch.setattr(_Mixin, "_handoff_prepare_session", lambda self, store=None: "my-session")
     monkeypatch.setattr(_Mixin, "_handoff_wait", lambda self, *a, **k: False)
 
     assert mixin._handle_handoff_command("/handoff telegram") is False

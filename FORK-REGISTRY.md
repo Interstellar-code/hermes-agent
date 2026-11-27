@@ -6,6 +6,35 @@ same commit** as any divergence-touching change. Git history remains the source 
 is a **claims ledger with provenance** — every entry carries implementing SHAs and a last-verified
 stamp. An entry without a SHA is a rumor, not a claim.
 
+**v0.23.4 integration in progress (2026-11-27).** The anchors and dispositions below
+are historical v0.21.3 evidence, not verification against the new upstream tree. Fork
+main before integration was `1197aa85317ba0cb92ff9a2615a6320a26ced788`; the prior
+content-integrated tree is `345cd2b057a452236de401d3534b8502a7465e8d`. Target upstream
+is `8fc0374447313e276f6b9a2764bfc750190c966a`. The fork's memory gitlink at that main
+is `b00c98f328e9060debf2421630d3d9453635766e`, not the historical pin below. The
+fork also owns `plugins/system-one-router/` and subsequent workflow-engine, memory,
+session-anchor and SwitchUI project-map changes absent from the historical inventory.
+The fork retains its Langfuse plugin and its telemetry fail-safe rather than discarding
+the contract with upstream's migration to an external plugin. Compatibility and all
+preservation gates remain unverified until the integration is reconciled and tested.
+
+**v0.23.4 reconciliation decisions.** The pre-existing browser-control and artifact
+HTTP APIs were retired upstream and their retirement was approved for this sync; current
+browser functionality is retained. Session handoff expiry, status and targets now use
+`persistence.coordination`; session/project bindings and SwitchUI project rollups use
+the persistence repositories. TUI subgoal and yolo remain in-process, while prompt and
+compose remain editor-only. Generic readonly schema-drift repair uses upstream's
+guarded reconciliation; unsafe repair can now return a typed refusal instead of opening
+the drifted store silently. None of these dispositions is a passing verification stamp.
+Delegation's fork-owned `agent_id` is a reserved core task parameter under upstream's
+provider routing and persists through live and durable continuations; older records
+recover the value from their session marker. Verification is pending.
+**Memory policy risk, unverified for release:** the pinned Mnemosyne engine seeds `cron`
+into `skip_contexts`, while its provider's passive-cron default excludes it. Seeded
+configuration therefore causes full cron initialization skip unless configured otherwise;
+explicit cron tools can be unavailable. The gitlink remains unchanged. A focused test
+with an explicitly configured passive-cron policy passes; that does not prove the default.
+
 **Verification anchors** — re-stamped **2026-09-19** against **v0.21.3**, the current integration target. Read-only.
 
 | Anchor | Value |

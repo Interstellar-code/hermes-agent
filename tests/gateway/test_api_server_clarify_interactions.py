@@ -6,6 +6,9 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from gateway.config import PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_read import transcript_rows
+from tests.fixtures.storage_seed import seed_session
 
 
 @pytest.fixture
@@ -16,13 +19,9 @@ def adapter():
 
 
 @pytest.fixture
-def session_db(monkeypatch, _isolate_hermes_home):
-    import hermes_state
-    from hermes_constants import get_hermes_home
-    from hermes_state import SessionDB
-
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", get_hermes_home() / "state.db")
-    db = SessionDB()
+def session_db(_isolate_hermes_home, api_store):
+    db = open_persistence(profile_scope())
+    api_store(db)
     try:
         yield db
     finally:
@@ -56,7 +55,7 @@ async def test_capabilities_advertises_interaction_respond(adapter):
 async def test_session_clarify_endpoint_statuses_events_and_persists_receipt(adapter, session_db):
     from tools.clarify_gateway import clear_session, register
 
-    session_id = session_db.create_session("clarify-session", "api_server")
+    session_id = seed_session(session_db, "clarify-session", "api_server")
     app = _app(adapter)
     events = []
     # Interactive state is keyed by (profile, id); None is the profile for an
@@ -112,7 +111,7 @@ async def test_session_clarify_endpoint_statuses_events_and_persists_receipt(ada
     assert responded["selected_answer"] == "Core"
     assert responded["resolved"] is True
 
-    messages = session_db.get_messages(session_id)
+    messages = transcript_rows(session_db, session_id)
     receipt_msg = messages[-1]
     assert receipt_msg["role"] == "tool"
     assert receipt_msg["tool_name"] == "clarify"
@@ -137,7 +136,7 @@ async def test_session_clarify_endpoint_statuses_events_and_persists_receipt(ada
 async def test_session_interaction_respond_endpoint_resolves_clarify(adapter, session_db):
     from tools.clarify_gateway import clear_session, register
 
-    session_id = session_db.create_session("interaction-session", "api_server")
+    session_id = seed_session(session_db, "interaction-session", "api_server")
     interaction_id = "interaction_1"
     register(interaction_id, session_id, "Type a value", None)
     adapter._session_interactions[(None, interaction_id)] = {
@@ -176,7 +175,7 @@ async def test_session_interaction_respond_endpoint_resolves_clarify(adapter, se
     finally:
         clear_session(session_id)
 
-    receipt = json.loads(session_db.get_messages(session_id)[-1]["content"])
+    receipt = json.loads(transcript_rows(session_db, session_id)[-1]["content"])
     assert receipt["kind"] == "text"
     assert receipt["question"] == "Type a value"
     assert receipt["choices"] is None

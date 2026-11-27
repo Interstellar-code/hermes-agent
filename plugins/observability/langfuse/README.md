@@ -3,6 +3,11 @@
 This plugin ships bundled with Hermes but is **opt-in** — it only loads when
 you explicitly enable it.
 
+This fork retains the bundled plugin rather than migrating to the external
+catalog version. When both are installed, discovery keeps only the bundled
+`observability/langfuse` copy active; the existing `langfuse` enable/disable name
+still selects this plugin. No external plugin installation is required.
+
 ## Enable
 
 Pick one:
@@ -81,3 +86,4 @@ For personal sessions or shared Langfuse projects, prefer `metadata`.
 ```bash
 hermes plugins disable observability/langfuse
 ```
+

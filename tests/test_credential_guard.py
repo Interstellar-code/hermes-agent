@@ -1,77 +1,50 @@
-"""The autouse credential guard in conftest.py must actually be armed.
-
-``_block_real_copilot_credentials`` stops the suite reading a developer's real
-GitHub credential via ``gh auth token`` and sending it to GitHub's Copilot
-token-exchange endpoint. That leak was silent for a long time because
-``get_copilot_api_token`` swallows every exception, so a guard that quietly
-stopped working would be equally silent. These tests fail loudly if it does.
-"""
+"""Credential guards protect real I/O even after Copilot left the core."""
 
 from __future__ import annotations
 
+import subprocess
 import urllib.request
+from unittest.mock import Mock
 
 import pytest
 
 
-def test_gh_cli_token_shellout_is_blocked_by_default():
-    """Without opting in, the real `gh auth token` path must be unreachable."""
-    from hermes_cli import copilot_auth
-
+@pytest.mark.parametrize("command", [
+    ["gh", "auth", "token"],
+    ["/usr/local/bin/gh", "--hostname", "github.com", "auth", "token"],
+    ["C:\\Program Files\\GitHub CLI\\gh.exe", "auth", "token"],
+    "gh auth token",
+])
+def test_gh_cli_token_shellout_is_blocked_by_default(command):
+    """Neither plugins nor core callers may read the developer's gh token."""
     with pytest.raises(RuntimeError, match="credential guard"):
-        copilot_auth._try_gh_cli_token()
+        subprocess.run(command, capture_output=True, stdin=subprocess.DEVNULL)
 
 
-def test_resolve_copilot_token_cannot_reach_the_gh_cli():
-    """The guard must hold through the public entry point, not just the helper.
-
-    ``resolve_copilot_token`` checks env vars first and only then falls back to
-    the CLI; ``_hermetic_environment`` blanks those env vars, so this exercises
-    the fallback branch that the env-var scrubbing does not cover.
-    """
-    from hermes_cli import copilot_auth
-
+@pytest.mark.parametrize("url", [
+    "https://api.github.com/copilot_internal/v2/token",
+    "https://github.com/login/device/code",
+    "https://github.com/login/oauth/access_token",
+])
+def test_copilot_oauth_endpoint_is_blocked(url):
     with pytest.raises(RuntimeError, match="credential guard"):
-        copilot_auth.resolve_copilot_token()
+        urllib.request.urlopen(urllib.request.Request(url), timeout=0.01)
 
 
-def test_copilot_token_exchange_endpoint_is_blocked():
-    """A placeholder token must not be able to trigger a live exchange."""
-    from hermes_cli import copilot_auth
-
-    with pytest.raises(Exception) as excinfo:
-        copilot_auth.exchange_copilot_token("gho_placeholder_not_a_real_token")
-
-    assert "credential guard" in str(excinfo.value)
-
-
-def test_guard_does_not_block_unrelated_urlopen_traffic():
-    """The URL guard is deliberately narrow — it must not be a blanket block.
-
-    Only the Copilot OAuth/exchange paths are blocked; other urllib callers in
-    the codebase must be unaffected. A blanket host block would silently change
-    behavior for unrelated code.
-    """
-    req = urllib.request.Request("https://api.github.com/repos/octocat/hello-world")
-
-    # Reaching the network guard is what we are testing, not the response —
-    # so a connection error is a pass and the guard's RuntimeError is a fail.
-    try:
-        urllib.request.urlopen(req, timeout=0.01)
-    except RuntimeError as exc:  # pragma: no cover - only on regression
-        if "credential guard" in str(exc):
-            pytest.fail(
-                "credential guard blocked an unrelated github.com URL; it is "
-                "meant to match only the Copilot OAuth/exchange paths"
-            )
-        raise
-    except Exception:
-        pass  # network error / timeout — the guard let it through, as intended
+def test_guard_does_not_block_unrelated_urlopen_traffic(monkeypatch):
+    """An unrelated request reaches the transport, without using the network."""
+    response = Mock()
+    transport = Mock(return_value=response)
+    monkeypatch.setattr(urllib.request, "_opener", Mock(open=transport))
+    request = urllib.request.Request("https://api.github.com/repos/octocat/hello-world")
+    assert urllib.request.urlopen(request, timeout=0.01) is response
+    transport.assert_called_once()
 
 
-def test_opt_out_fixture_restores_the_real_function(real_try_gh_cli_token):
-    """The documented escape hatch must actually hand back the real callable."""
-    from hermes_cli import copilot_auth
-
-    assert copilot_auth._try_gh_cli_token is real_try_gh_cli_token
-    assert real_try_gh_cli_token.__name__ == "_try_gh_cli_token"
+def test_explicit_subprocess_fake_can_exercise_credential_consumers(monkeypatch):
+    """Boundary tests opt out with a fake, never a restored real gh probe."""
+    process = Mock()
+    fake = Mock(return_value=process)
+    monkeypatch.setattr(subprocess, "Popen", fake)
+    assert subprocess.Popen(["gh", "auth", "token"]) is process
+    fake.assert_called_once_with(["gh", "auth", "token"])

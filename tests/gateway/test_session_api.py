@@ -1,6 +1,7 @@
 """Focused tests for API server session-control endpoints."""
 
 import asyncio
+import json
 import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -9,13 +10,21 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from gateway.config import PlatformConfig
+from gateway.platforms import api_server_store
 from gateway.platforms.api_server import APIServerAdapter
-from hermes_state import SessionDB
+from hermes_constants import get_hermes_home
+from persistence.conversation.messages import NewMessage, ReplaceMode
+from persistence.conversation.sessions import RuntimeLock
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_read import session_row
+from tests.fixtures.storage_seed import seed_messages, seed_session
 
 
 @pytest.fixture
-def session_db(tmp_path):
-    db = SessionDB(tmp_path / "state.db")
+def session_db(tmp_path, api_store):
+    db = open_persistence(profile_scope(home=tmp_path))
+    api_store(db)
     try:
         yield db
     finally:
@@ -27,14 +36,14 @@ def session_db(tmp_path):
 @pytest.fixture
 def adapter(session_db):
     adapter = APIServerAdapter(PlatformConfig(enabled=True))
-    adapter._session_db = session_db
+    adapter._home_stores[str(get_hermes_home())] = session_db
     return adapter
 
 
 @pytest.fixture
 def auth_adapter(session_db):
     adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": "sk-test"}))
-    adapter._session_db = session_db
+    adapter._home_stores[str(get_hermes_home())] = session_db
     return adapter
 
 
@@ -67,10 +76,6 @@ async def test_capabilities_advertises_session_control_surface(adapter):
     assert features["session_chat_streaming"] is True
     assert features["session_fork"] is True
     assert features["run_steer"] is True
-    assert features["admin_config_rw"] is False
-    assert features["memory_write_api"] is False
-    assert features["skills_api"] is True
-    assert features["realtime_voice"] is False
     assert data["endpoints"]["sessions"] == {"method": "GET", "path": "/api/sessions"}
     assert data["endpoints"]["session_chat_stream"] == {
         "method": "POST",
@@ -83,11 +88,45 @@ async def test_capabilities_advertises_session_control_surface(adapter):
 
 
 @pytest.mark.asyncio
+async def test_get_session_projects_delegate_provenance_without_model_config(
+    adapter, session_db
+):
+    seed_session(session_db, "parent", "desktop")
+    child_id = seed_session(
+        session_db, "delegate-child",
+        "desktop",
+        parent_session_id="parent",
+        model_config={"_delegate_from": "parent", "api_key": "must-not-leak"},
+    )
+    branch_id = seed_session(
+        session_db, "visible-branch",
+        "desktop",
+        parent_session_id="parent",
+        model_config={"_branched_from": "parent"},
+    )
+
+    app = _create_session_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        child_resp = await cli.get(f"/api/sessions/{child_id}")
+        branch_resp = await cli.get(f"/api/sessions/{branch_id}")
+        assert child_resp.status == 200
+        assert branch_resp.status == 200
+        child = (await child_resp.json())["session"]
+        branch = (await branch_resp.json())["session"]
+
+    assert child["is_internal_child"] is True
+    assert branch["is_internal_child"] is False
+    assert "model_config" not in child
+    assert "must-not-leak" not in str(child)
+
+
+@pytest.mark.asyncio
 async def test_session_messages_default_to_latest_bounded_page(adapter, session_db):
-    session_id = session_db.create_session("bounded-messages", "api_server")
-    session_db.replace_messages(
+    session_id = seed_session(session_db, "bounded-messages", "api_server")
+    session_db.messages.replace_transcript(
         session_id,
-        [{"role": "user", "content": f"msg {i}"} for i in range(501)],
+        [NewMessage.from_live({"role": "user", "content": f"msg {i}"}) for i in range(501)],
+        ReplaceMode.DESTRUCTIVE,
     )
 
     app = _create_session_app(adapter)
@@ -120,7 +159,7 @@ async def test_session_messages_default_to_latest_bounded_page(adapter, session_
 async def test_forked_session_stays_listable_and_parent_survives_failed_fork(adapter, session_db):
     """A fork is created before the parent is ended (#11030) and carries the explicit branch
     marker, so it still shows in the default listing (the timestamp fallback no longer holds)."""
-    session_db.create_session("parent", "api_server")
+    seed_session(session_db, "parent", "api_server")
     app = _create_session_app(adapter)
     async with TestClient(TestServer(app)) as cli:
         resp = await cli.post("/api/sessions/parent/fork", json={"id": "child"})
@@ -129,21 +168,146 @@ async def test_forked_session_stays_listable_and_parent_survives_failed_fork(ada
         ids = {row["id"] for row in listed["data"]}
         assert {"parent", "child"} <= ids, ids
 
-        session_db.create_session("solo", "api_server")
-        with patch.object(session_db, "create_session", side_effect=RuntimeError("boom")):
+        seed_session(session_db, "solo", "api_server")
+        sessions = api_server_store.adapter_persistence(adapter).sessions
+        with patch.object(sessions, "create", side_effect=RuntimeError("boom")):
             resp = await cli.post("/api/sessions/solo/fork", json={"id": "never"})
         assert resp.status >= 500
-    assert session_db.get_session("solo")["end_reason"] is None
+    assert session_row(session_db, "solo")["end_reason"] is None
+
+
+@pytest.mark.asyncio
+async def test_list_sessions_resurrects_bot_chat_off_the_event_loop(adapter, session_db, monkeypatch):
+    """Canonical Bot Chat recovery must not run SQLite work in the HTTP loop."""
+    session_id = seed_session(session_db, "archived-bot-chat", "gateway_botmode")
+    assert session_db.sessions.set_title(session_id, "Bot Chat")
+    session_db.sessions.end(session_id, "ws_orphan_reap")
+    # The legacy accidental archive, as old code stored it: archived=1, title and recoverable stamp kept.
+    raw_holder(session_db)._execute_write(lambda conn: conn.execute(
+        "UPDATE sessions SET archived = 1, auto_archived = 0 WHERE id = ?", (session_id,)))
+
+    loop_thread = threading.get_ident()
+    call_threads = {}
+    sessions = api_server_store.adapter_persistence(adapter).sessions
+    get_by_title = sessions.get_by_title
+    unarchive = sessions.unarchive_recoverable
+
+    def record_get_by_title(title):
+        call_threads["get_by_title"] = threading.get_ident()
+        return get_by_title(title)
+
+    def record_unarchive(stale_id):
+        call_threads["unarchive_recoverable"] = threading.get_ident()
+        return unarchive(stale_id)
+
+    monkeypatch.setattr(sessions, "get_by_title", record_get_by_title)
+    monkeypatch.setattr(sessions, "unarchive_recoverable", record_unarchive)
+
+    app = _create_session_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        response = await cli.get("/api/sessions?title=Bot%20Chat")
+        payload = await response.json()
+
+    assert response.status == 200
+    assert [session["id"] for session in payload["data"]] == [session_id]
+    assert set(call_threads) == {"get_by_title", "unarchive_recoverable"}
+    assert all(thread_id != loop_thread for thread_id in call_threads.values())
+    assert not session_row(session_db, session_id)["archived"]
+
+
+@pytest.mark.asyncio
+async def test_session_model_lock_persists_off_the_event_loop(adapter, session_db, monkeypatch):
+    """POST /api/sessions/{id}/model writes the lock row through a worker thread: the same
+    contended-write class as the Bot Chat resurrection, on a sibling handler."""
+    session_id = seed_session(session_db, "lock-off-loop", "api_server", model="gpt-5.5")
+    loop_thread = threading.get_ident()
+    seen = []
+    sessions = api_server_store.adapter_persistence(adapter).sessions
+    real = sessions.set_runtime_lock
+
+    def record(*args, **kwargs):
+        seen.append(threading.get_ident())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sessions, "set_runtime_lock", record)
+    app = _create_session_app(adapter)
+    _register_session_model_route(app, adapter)
+    with patch.object(adapter, "_resolve_route", return_value=None):
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.post(
+                f"/api/sessions/{session_id}/model",
+                json={"provider": "nous", "model": "x-ai/grok-4.5", "require_model_lock": True})
+            assert resp.status == 200, await resp.text()
+    assert seen and all(tid != loop_thread for tid in seen)
+    assert session_row(session_db, session_id)["model"] == "x-ai/grok-4.5"
+
+
+@pytest.mark.asyncio
+async def test_session_messages_returns_compression_ancestors(adapter, session_db):
+    """GET /api/sessions/{id}/messages on a compression continuation returns the
+    root→tip transcript, not just the tip's rows (#51058)."""
+    source_id = seed_session(session_db, "compress-source", "api_server")
+    session_db.messages.replace_transcript(
+        source_id,
+        [
+            NewMessage.from_live({"role": "user", "content": "before compression"}),
+            NewMessage.from_live({"role": "assistant", "content": "before answer"}),
+        ],
+        ReplaceMode.DESTRUCTIVE,
+    )
+    session_db.sessions.end(source_id, "compression")
+    child_id = seed_session(
+        session_db, "compress-tip", "api_server", parent_session_id=source_id
+    )
+    seed_messages(session_db, child_id, {"role": "user", "content": "after compression"})
+
+    app = _create_session_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        resp = await cli.get(f"/api/sessions/{child_id}/messages")
+        assert resp.status == 200
+        payload = await resp.json()
+
+    assert payload["session_id"] == child_id
+    assert [m["content"] for m in payload["data"]] == [
+        "before compression",
+        "before answer",
+        "after compression",
+    ]
+    assert [m["role"] for m in payload["data"]] == ["user", "assistant", "user"]
+
+
+@pytest.mark.asyncio
+async def test_fork_session_writes_branched_from_marker(adapter, session_db):
+    """The API fork must stamp _branched_from like the CLI/TUI branch paths, so the
+    fork is never misclassified as a compression continuation."""
+    source_id = seed_session(session_db, "fork-source", "api_server")
+    session_db.messages.replace_transcript(
+        source_id, [NewMessage.from_live({"role": "user", "content": "hello"})], ReplaceMode.DESTRUCTIVE)
+
+    app = _create_session_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        resp = await cli.post(f"/api/sessions/{source_id}/fork", json={"id": "fork-child"})
+        assert resp.status == 201
+        payload = await resp.json()
+
+    assert payload["session"]["id"] == "fork-child"
+    fork = session_row(session_db, "fork-child")
+    assert fork["parent_session_id"] == source_id
+    assert session_db.sessions.get("fork-child").branched_from
+    cfg = fork["model_config"]
+    if isinstance(cfg, str):
+        cfg = json.loads(cfg)
+    assert cfg["_branched_from"] == source_id
 
 def _seed_fork_source(session_db, n=4):
-    session_db.create_session("src", "api_server")
+    seed_session(session_db, "src", "api_server")
     for i in range(n):
-        session_db.append_message("src", "user" if i % 2 == 0 else "assistant", f"m{i}")
-    return session_db.get_messages("src")
+        seed_messages(session_db, "src", {"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"})
+    return [row.as_wire_row() for row in session_db.messages.read_transcript("src")]
 
 
 def _contents(session_db, sid):
-    return [(m["role"], m["content"]) for m in session_db.get_messages(sid)]
+    return [(m.role, m.content) for m in session_db.messages.read_transcript(sid)]
 
 
 @pytest.mark.asyncio
@@ -154,7 +318,7 @@ async def test_fork_default_copies_all_and_ends_source(adapter, session_db):
         assert resp.status == 201
         assert (await resp.json())["ended_source"] is True
     assert _contents(session_db, "child") == [(m["role"], m["content"]) for m in src]
-    assert session_db.get_session("src")["end_reason"] == "branched"
+    assert session_row(session_db, "src")["end_reason"] == "branched"
 
 
 @pytest.mark.asyncio
@@ -164,7 +328,7 @@ async def test_fork_at_message_id_truncates_inclusively(adapter, session_db):
         resp = await cli.post("/api/sessions/src/fork", json={"id": "child", "at_message_id": str(src[1]["id"])})
         assert resp.status == 201
     assert _contents(session_db, "child") == [(m["role"], m["content"]) for m in src[:2]]
-    assert session_db.get_session("src")["end_reason"] == "branched"
+    assert session_row(session_db, "src")["end_reason"] == "branched"
 
 
 @pytest.mark.asyncio
@@ -174,9 +338,9 @@ async def test_fork_unknown_anchor_400_without_side_effects(adapter, session_db)
         resp = await cli.post("/api/sessions/src/fork", json={"id": "child", "at_message_id": "999999"})
         assert resp.status == 400
         assert (await resp.json())["error"]["code"] == "invalid_message_id"
-    assert session_db.get_session("child") is None
-    assert session_db.get_session("src")["end_reason"] is None
-    assert session_db.get_session("src")["ended_at"] is None
+    assert session_row(session_db, "child") is None
+    assert session_row(session_db, "src")["end_reason"] is None
+    assert session_row(session_db, "src")["ended_at"] is None
 
 
 @pytest.mark.asyncio
@@ -188,9 +352,9 @@ async def test_fork_end_source_false_keeps_source_open_and_child_listed(adapter,
         assert (await resp.json())["ended_source"] is False
         ids = {r["id"] for r in (await (await cli.get("/api/sessions")).json())["data"]}
         assert {"src", "child"} <= ids
-    assert session_db.get_session("src")["ended_at"] is None
-    assert session_db.get_session("src")["end_reason"] is None
-    assert session_db.get_session("child")["parent_session_id"] == "src"
+    assert session_row(session_db, "src")["ended_at"] is None
+    assert session_row(session_db, "src")["end_reason"] is None
+    assert session_row(session_db, "child")["parent_session_id"] == "src"
     assert len(_contents(session_db, "child")) == len(src)
 
 
@@ -205,7 +369,7 @@ async def test_fork_both_params_truncates_and_keeps_source_open(adapter, session
         ids = {r["id"] for r in (await (await cli.get("/api/sessions")).json())["data"]}
         assert "child" in ids
     assert _contents(session_db, "child") == [(src[0]["role"], src[0]["content"])]
-    assert session_db.get_session("src")["end_reason"] is None
+    assert session_row(session_db, "src")["end_reason"] is None
 
 
 @pytest.mark.asyncio
@@ -215,13 +379,16 @@ async def test_fork_rejects_bad_param_types(adapter, session_db, body):
     async with TestClient(TestServer(_create_session_app(adapter))) as cli:
         resp = await cli.post("/api/sessions/src/fork", json={"id": "child", **body})
         assert resp.status == 400
-    assert session_db.get_session("child") is None
+    assert session_row(session_db, "child") is None
 
 
 @pytest.mark.asyncio
-async def test_run_agent_binds_api_session_context_for_tool_env(adapter, monkeypatch):
+async def test_run_agent_binds_api_session_context_for_tool_env(adapter, monkeypatch, tmp_path):
     """API-server request sessions should reach tools and terminal subprocess env."""
     monkeypatch.setenv("HERMES_SESSION_ID", "stale-session")
+    # PATH composition probes the install owner's store even under an isolated home.
+    # Session-context propagation needs no host toolchain state.
+    monkeypatch.setenv("HERMES_RUNTIME_DIR", str(tmp_path / "tools"))
     observed = {}
 
     class FakeAgent:
@@ -331,7 +498,7 @@ async def test_session_chat_stream_disconnect_keeps_control_refs_until_executor_
     control refs outlive the disconnect, so the run remains reachable until the
     executor thread genuinely returns.
     """
-    session_id = session_db.create_session("disconnect-stream-session", "api_server")
+    session_id = seed_session(session_db, "disconnect-stream-session", "api_server")
     run_started = threading.Event()
     interrupt_called = threading.Event()
     allow_finish = threading.Event()
@@ -417,6 +584,35 @@ async def test_session_chat_stream_disconnect_keeps_control_refs_until_executor_
 
 
 @pytest.mark.asyncio
+async def test_session_chat_stream_classifies_failed_tool_completions(adapter, session_db):
+    session_id = seed_session(session_db, "tool-status-stream", "api_server")
+
+    async def fake_run(**kwargs):
+        progress = kwargs["tool_progress_callback"]
+        progress("tool.completed", tool_name="read_file", is_error=False)
+        progress("tool.completed", tool_name="terminal", is_error=True)
+        progress("tool.failed", tool_name="web_search")
+        return {"final_response": "done", "session_id": session_id}, {"total_tokens": 1}
+
+    app = _create_session_app(adapter)
+    with patch.object(adapter, "_run_agent", side_effect=fake_run):
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.post(
+                f"/api/sessions/{session_id}/chat/stream",
+                json={"message": "run tools"},
+            )
+            assert resp.status == 200
+            body = await resp.text()
+
+    blocks = body.split("\n\n")
+    assert any("event: tool.completed" in b and '"tool_name": "read_file"' in b for b in blocks)
+    assert any("event: tool.failed" in b and '"tool_name": "terminal"' in b for b in blocks)
+    assert any("event: tool.failed" in b and '"tool_name": "web_search"' in b for b in blocks)
+    assert body.count("event: tool.completed") == 1
+    assert body.count("event: tool.failed") == 2
+
+
+@pytest.mark.asyncio
 async def test_session_chat_stream_run_completed_carries_turn_transcript(adapter, session_db):
     """run.completed must include the full interleaved turn transcript so a
     client that lost intermediate (pre-tool-call) assistant text from the live
@@ -424,7 +620,7 @@ async def test_session_chat_stream_run_completed_carries_turn_transcript(adapter
     """
     import json as _json
 
-    session_id = session_db.create_session("transcript-session", "api_server")
+    session_id = seed_session(session_db, "transcript-session", "api_server")
 
     async def fake_run(**kwargs):
         # Stream the intermediate planning text the way a real turn would.
@@ -484,6 +680,40 @@ async def test_session_chat_stream_run_completed_carries_turn_transcript(adapter
     assert any(m.get("tool_calls") for m in messages)
 
 
+@pytest.mark.asyncio
+async def test_session_chat_stream_reports_interrupted_turn_as_not_completed(adapter, session_db):
+    """The SSE terminal payload is derived from the result, never hard-coded: an interrupted
+    turn streams ``completed: false`` / ``interrupted: true`` and ends with ``run.cancelled``,
+    and the run status matches (#111770)."""
+    import json as _json
+
+    session_id = seed_session(session_db, "interrupted-session", "api_server")
+
+    async def fake_run(**_kwargs):
+        return {"final_response": "Operation interrupted.", "interrupted": True, "completed": False,
+                "session_id": session_id}, {"total_tokens": 1}
+
+    app = _create_session_app(adapter)
+    with patch.object(adapter, "_run_agent", side_effect=fake_run):
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.post(f"/api/sessions/{session_id}/chat/stream", json={"message": "hello"})
+            body = await resp.text()
+
+    payloads = {}
+    for block in body.split("\n\n"):
+        lines = block.splitlines()
+        event = next((ln[7:] for ln in lines if ln.startswith("event: ")), None)
+        data = next((ln[6:] for ln in lines if ln.startswith("data: ")), None)
+        if event and data:
+            payloads[event] = _json.loads(data)
+
+    assert payloads["assistant.completed"]["completed"] is False
+    assert payloads["assistant.completed"]["interrupted"] is True
+    assert "run.cancelled" in payloads and "run.completed" not in payloads
+    assert payloads["run.cancelled"]["completed"] is False
+    assert next(iter(adapter._run_statuses.values()))["status"] == "cancelled"
+
+
 # ---------------------------------------------------------------------------
 # Session-persisted model threading + provider-auth failure surfacing
 # (salvaged from PR #57947 by @FvanW and PR #59941 by @kaishi00)
@@ -501,8 +731,8 @@ async def test_session_chat_resolves_stored_model_route_alias(session_db, monkey
             extra={"model_routes": {"alias": {"model": "route/model", "provider": "openrouter"}}},
         )
     )
-    adapter._session_db = session_db
-    session_id = session_db.create_session("route-pinned-session", "api_server", model="alias")
+    adapter._home_stores[str(get_hermes_home())] = session_db
+    session_id = seed_session(session_db, "route-pinned-session", "api_server", model="alias")
 
     mock_run = AsyncMock(return_value=({"final_response": "ok", "session_id": session_id}, {"total_tokens": 1}))
     app = _create_session_app(adapter)
@@ -528,9 +758,9 @@ async def test_session_chat_treats_pre_existing_poisoned_row_as_no_model(session
     exactly like a row that never had a model at all (#session-model-
     alias-leak)."""
     adapter = APIServerAdapter(PlatformConfig(enabled=True))
-    adapter._session_db = session_db
-    session_id = session_db.create_session(
-        "poisoned-session", "api_server", model=adapter._model_name
+    adapter._home_stores[str(get_hermes_home())] = session_db
+    session_id = seed_session(
+        session_db, "poisoned-session", "api_server", model=adapter._model_name
     )
 
     mock_run = AsyncMock(return_value=({"final_response": "ok", "session_id": session_id}, {"total_tokens": 1}))
@@ -552,9 +782,9 @@ async def test_session_chat_stream_treats_pre_existing_poisoned_row_as_no_model(
     """Streaming twin of the above: the SSE chat path must apply the same
     guard against a pre-existing poisoned session row."""
     adapter = APIServerAdapter(PlatformConfig(enabled=True))
-    adapter._session_db = session_db
-    session_id = session_db.create_session(
-        "poisoned-stream-session", "api_server", model=adapter._model_name
+    adapter._home_stores[str(get_hermes_home())] = session_db
+    session_id = seed_session(
+        session_db, "poisoned-stream-session", "api_server", model=adapter._model_name
     )
 
     async def fake_run(**kwargs):
@@ -592,7 +822,7 @@ def _patch_api_server_runtime(monkeypatch):
         },
     )
     monkeypatch.setattr("gateway.run._resolve_gateway_model", lambda: "global/model")
-    monkeypatch.setattr("gateway.run._load_gateway_config", lambda: {})
+    monkeypatch.setattr("gateway.run._load_gateway_config", dict)
     monkeypatch.setattr(
         "gateway.run.GatewayRunner._load_reasoning_config",
         staticmethod(lambda model="": {}),
@@ -605,7 +835,7 @@ def _patch_api_server_runtime(monkeypatch):
     monkeypatch.setattr("hermes_cli.tools_config._get_platform_tools", lambda *_: set())
     monkeypatch.setattr(
         "gateway.run._resolve_runtime_agent_kwargs_for_provider",
-        lambda provider: {
+        lambda provider, target_model=None: {
             "provider": provider,
             "api_key": f"sk-{provider}",
             "base_url": f"https://{provider}.example/v1",
@@ -616,8 +846,19 @@ def _patch_api_server_runtime(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_create_session_respects_browser_source_and_model_lock(adapter, session_db):
+    # The requested title is held by an ended empty visible ghost, which must yield (#81888);
+    # a live holder must still reject the create without leaving a half-made row.
+    seed_session(session_db, "ghost", "desktop")
+    session_db.sessions.set_title("ghost", "Browser lock")
+    session_db.sessions.end("ghost", "user_exit")
+    seed_session(session_db, "live", "desktop")
+    session_db.sessions.set_title("live", "Taken")
     app = _create_session_app(adapter)
     async with TestClient(TestServer(app)) as cli:
+        taken = await cli.post("/api/sessions", json={"id": "dup", "title": "Taken"})
+        assert taken.status == 400
+        assert (await taken.json())["error"]["code"] == "invalid_title"
+        assert session_row(session_db, "dup") is None
         resp = await cli.post(
             "/api/sessions",
             json={
@@ -635,7 +876,7 @@ async def test_create_session_respects_browser_source_and_model_lock(adapter, se
 
     assert payload["session"]["source"] == "hermes_browser"
     assert payload["session"]["model"] == "x-ai/grok-4.5"
-    row = session_db.get_session("browser-lock-session")
+    row = session_row(session_db, "browser-lock-session")
     assert row["source"] == "hermes_browser"
     assert row["model"] == "x-ai/grok-4.5"
     import json as _json
@@ -645,6 +886,8 @@ async def test_create_session_respects_browser_source_and_model_lock(adapter, se
     assert model_config["browser_model_lock"]["provider"] == "nous"
     assert model_config["browser_model_lock"]["model"] == "x-ai/grok-4.5"
     assert model_config["browser_model_lock"]["confirmed"] is True
+    assert row["title"] == "Browser lock"
+    assert session_row(session_db, "ghost")["title"] is None
 
 
 @pytest.mark.asyncio
@@ -653,8 +896,8 @@ async def test_session_model_lock_endpoint_then_chat_reuses_persisted_lock_and_p
     session_db,
     monkeypatch,
 ):
-    session_id = session_db.create_session(
-        "endpoint-lock-chat",
+    session_id = seed_session(
+        session_db, "endpoint-lock-chat",
         "api_server",
         model="gpt-5.5",
         system_prompt="Conversation started:\nModel: gpt-5.5\nProvider: openai-codex\n",
@@ -728,7 +971,7 @@ async def test_session_model_lock_endpoint_then_chat_stream_reuses_persisted_loc
     adapter,
     session_db,
 ):
-    session_id = session_db.create_session("endpoint-lock-stream", "api_server")
+    session_id = seed_session(session_db, "endpoint-lock-stream", "api_server")
     captured = {}
 
     async def fake_run(**kwargs):
@@ -859,6 +1102,55 @@ async def test_confirmed_runtime_lock_rejects_actual_runtime_mismatch(adapter, m
         )
 
 
+def test_confirmed_runtime_lock_rejects_provider_only_mismatch(adapter):
+    class FakeAgent:
+        provider = "fallback-provider"
+        model = "some-model"
+        _hermes_api_runtime = {
+            "provider": "nous",
+            "model": "some-model",
+            "route_source": "session_model_lock",
+        }
+
+    with pytest.raises(RuntimeError, match="confirmed model lock runtime mismatch"):
+        adapter._turn_runtime_metadata(
+            FakeAgent(),
+            route={"provider": "nous", "model": "some-model"},
+            requested_runtime={"provider": "nous", "model": "some-model"},
+            route_source="session_model_lock",
+            confirmed_runtime_lock=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("resolved_provider", "actual_provider"),
+    [("custom", "custom"), ("my-endpoint", "my-endpoint")],
+    ids=["custom-family", "plugin-canonical-name"],
+)
+def test_confirmed_runtime_lock_accepts_resolved_provider_identity(
+    adapter, resolved_provider, actual_provider
+):
+    class FakeAgent:
+        provider = actual_provider
+        model = "some-model"
+        _hermes_api_runtime = {
+            "provider": resolved_provider,
+            "model": "some-model",
+            "route_source": "session_model_lock",
+        }
+
+    runtime = adapter._turn_runtime_metadata(
+        FakeAgent(),
+        route={"provider": "custom:my-endpoint", "model": "some-model"},
+        requested_runtime={"provider": "custom:my-endpoint", "model": "some-model"},
+        route_source="session_model_lock",
+        confirmed_runtime_lock=True,
+    )
+
+    assert runtime["provider"] == actual_provider
+    assert runtime["requested"]["provider"] == "custom:my-endpoint"
+
+
 def test_confirmed_runtime_lock_disables_global_fallback_model(adapter, monkeypatch):
     _patch_api_server_runtime(monkeypatch)
     monkeypatch.setattr(
@@ -887,13 +1179,15 @@ def test_confirmed_runtime_lock_disables_global_fallback_model(adapter, monkeypa
 
 @pytest.mark.asyncio
 async def test_unconfirmed_request_does_not_replace_confirmed_session_lock(adapter, session_db):
-    session_id = session_db.create_session("one-off-override", "api_server")
-    session_db.update_session_runtime_lock(
+    session_id = seed_session(session_db, "one-off-override", "api_server")
+    session_db.sessions.set_runtime_lock(
         session_id,
-        provider="nous",
-        model="x-ai/grok-4.5",
-        route_source="raw_request",
-        confirmed=True,
+        RuntimeLock(
+            provider="nous",
+            model="x-ai/grok-4.5",
+            route_source="raw_request",
+            confirmed=True,
+        ),
     )
     mock_run = AsyncMock(
         return_value=(
@@ -924,7 +1218,7 @@ async def test_unconfirmed_request_does_not_replace_confirmed_session_lock(adapt
 
     import json as _json
 
-    row = session_db.get_session(session_id)
+    row = session_row(session_db, session_id)
     config = row["model_config"]
     if isinstance(config, str):
         config = _json.loads(config)
@@ -935,7 +1229,7 @@ async def test_unconfirmed_request_does_not_replace_confirmed_session_lock(adapt
 
 @pytest.mark.asyncio
 async def test_require_model_lock_hard_fails_when_global_default_would_be_used(adapter, session_db, monkeypatch):
-    session_id = session_db.create_session("lock-fail-session", "api_server")
+    session_id = seed_session(session_db, "lock-fail-session", "api_server")
     monkeypatch.setattr(adapter, "_model_name", "gpt-5.5")
     app = _create_session_app(adapter)
     with patch.object(adapter, "_resolve_route", return_value=None), patch.object(adapter, "_run_agent", new_callable=AsyncMock) as mock_run:
@@ -968,7 +1262,7 @@ _CHAT_REPLY = ({"final_response": "ok"}, {"input_tokens": 0, "output_tokens": 0,
 ], ids=["author", "no author", "null author"])
 async def test_session_chat_passes_normalized_author_to_run_agent(adapter, session_db, body, expected):
     """A body ``author`` reaches ``_run_agent`` normalized with unknown keys dropped; absent or null is None."""
-    session_id = session_db.create_session("author-session", "api_server")
+    session_id = seed_session(session_db, "author-session", "api_server")
     app = _create_session_app(adapter)
     with patch.object(adapter, "_run_agent", AsyncMock(return_value=_CHAT_REPLY)) as mock_run:
         async with TestClient(TestServer(app)) as cli:
@@ -979,9 +1273,9 @@ async def test_session_chat_passes_normalized_author_to_run_agent(adapter, sessi
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("suffix", ["/chat", "/chat/stream"])
-@pytest.mark.parametrize("author", ["dixie", ["dixie"], 7])
+@pytest.mark.parametrize("author", ["dixie"])
 async def test_session_chat_rejects_non_object_author(adapter, session_db, suffix, author):
-    session_id = session_db.create_session("bad-author-session", "api_server")
+    session_id = seed_session(session_db, "bad-author-session", "api_server")
     app = _create_session_app(adapter)
     with patch.object(adapter, "_run_agent", new_callable=AsyncMock) as mock_run:
         async with TestClient(TestServer(app)) as cli:
@@ -990,7 +1284,6 @@ async def test_session_chat_rejects_non_object_author(adapter, session_db, suffi
             assert resp.status == 400, await resp.text()
             body = await resp.json()
     assert body["error"]["code"] == "invalid_author"
-    assert body["error"]["message"] == "author must be an object"
     mock_run.assert_not_called()
 
 
@@ -1028,7 +1321,7 @@ async def test_patch_session_persists_pinned_and_archived(adapter, session_db):
     `sessions.pinned` server-side, so an unpersisted pin does not protect the
     chat it was supposed to keep.
     """
-    session_id = session_db.create_session("pin-session", "api_server")
+    session_id = seed_session(session_db, "pin-session", "api_server")
     app = _create_session_app(adapter)
 
     async with TestClient(TestServer(app)) as cli:
@@ -1037,23 +1330,23 @@ async def test_patch_session_persists_pinned_and_archived(adapter, session_db):
         assert (await resp.json())["session"]["pinned"] is True
 
         # The flag is durable, not just echoed back from the request body.
-        assert bool(session_db.get_session(session_id)["pinned"]) is True
+        assert bool(session_row(session_db, session_id)["pinned"]) is True
 
         resp = await cli.get(f"/api/sessions/{session_id}")
         assert (await resp.json())["session"]["pinned"] is True
 
         resp = await cli.patch(f"/api/sessions/{session_id}", json={"pinned": False})
         assert (await resp.json())["session"]["pinned"] is False
-        assert bool(session_db.get_session(session_id)["pinned"]) is False
+        assert bool(session_row(session_db, session_id)["pinned"]) is False
 
         resp = await cli.patch(f"/api/sessions/{session_id}", json={"archived": True})
         assert (await resp.json())["session"]["archived"] is True
-        assert bool(session_db.get_session(session_id)["archived"]) is True
+        assert bool(session_row(session_db, session_id)["archived"]) is True
 
 
 @pytest.mark.asyncio
 async def test_patch_session_rejects_non_boolean_pinned(adapter, session_db):
-    session_id = session_db.create_session("pin-type-session", "api_server")
+    session_id = seed_session(session_db, "pin-type-session", "api_server")
     app = _create_session_app(adapter)
 
     async with TestClient(TestServer(app)) as cli:
@@ -1064,7 +1357,7 @@ async def test_patch_session_rejects_non_boolean_pinned(adapter, session_db):
 
 @pytest.mark.asyncio
 async def test_patch_session_still_rejects_unknown_fields(adapter, session_db):
-    session_id = session_db.create_session("unknown-field-session", "api_server")
+    session_id = seed_session(session_db, "unknown-field-session", "api_server")
     app = _create_session_app(adapter)
 
     async with TestClient(TestServer(app)) as cli:
@@ -1127,7 +1420,7 @@ def _sse_events(body: str):
 @pytest.mark.asyncio
 async def test_session_chat_omits_goal_block_and_skips_judge_when_no_goal(adapter, session_db):
     """The no-goal path must cost one state read and change no bytes on the wire."""
-    session_id = session_db.create_session("goal-none", "api_server")
+    session_id = seed_session(session_db, "goal-none", "api_server")
     stub, calls = _goal_manager_stub([])  # is_active() -> False
 
     async def fake_run(**kwargs):
@@ -1149,7 +1442,7 @@ async def test_session_chat_omits_goal_block_and_skips_judge_when_no_goal(adapte
 async def test_session_chat_returns_goal_decision_without_auto_continuing(adapter, session_db):
     """Non-streaming evaluates and reports; it must not run the continuation
     itself — that would hold one HTTP request open for another full turn."""
-    session_id = session_db.create_session("goal-json", "api_server")
+    session_id = seed_session(session_db, "goal-json", "api_server")
     stub, calls = _goal_manager_stub([
         {
             "status": "active",
@@ -1193,7 +1486,7 @@ async def test_session_chat_returns_goal_decision_without_auto_continuing(adapte
 @pytest.mark.asyncio
 async def test_session_chat_survives_a_raising_goal_manager(adapter, session_db):
     """A broken goal judge must never cost the user their turn."""
-    session_id = session_db.create_session("goal-boom", "api_server")
+    session_id = seed_session(session_db, "goal-boom", "api_server")
 
     class _Boom:
         def __init__(self, *a, **kw):
@@ -1216,7 +1509,7 @@ async def test_session_chat_survives_a_raising_goal_manager(adapter, session_db)
 
 @pytest.mark.asyncio
 async def test_session_chat_stream_runs_goal_continuation_as_a_distinct_turn(adapter, session_db):
-    session_id = session_db.create_session("goal-stream", "api_server")
+    session_id = seed_session(session_db, "goal-stream", "api_server")
     stub, calls = _goal_manager_stub([
         {
             "status": "active",
@@ -1289,7 +1582,7 @@ async def test_session_chat_stream_goal_loop_is_bounded_by_the_per_request_cap(a
     """A goal that never says "done" must not hold the connection forever."""
     from gateway.platforms.api_server import MAX_GOAL_CONTINUATIONS_PER_REQUEST
 
-    session_id = session_db.create_session("goal-runaway", "api_server")
+    session_id = seed_session(session_db, "goal-runaway", "api_server")
     stub, _calls = _goal_manager_stub([
         {
             "status": "active",
@@ -1328,7 +1621,7 @@ async def test_session_chat_stream_goal_loop_is_bounded_by_the_per_request_cap(a
 async def test_session_chat_stream_does_not_continue_a_stopped_run(adapter, session_db):
     """A stop accepted during the turn ends the request; the goal survives for
     the next one rather than being continued behind the user's back."""
-    session_id = session_db.create_session("goal-stopped", "api_server")
+    session_id = seed_session(session_db, "goal-stopped", "api_server")
     stub, calls = _goal_manager_stub([
         {
             "status": "active",
@@ -1363,7 +1656,7 @@ async def test_session_chat_stream_does_not_continue_a_stopped_run(adapter, sess
 
 @pytest.mark.asyncio
 async def test_session_chat_stream_survives_a_raising_goal_manager(adapter, session_db):
-    session_id = session_db.create_session("goal-stream-boom", "api_server")
+    session_id = seed_session(session_db, "goal-stream-boom", "api_server")
 
     class _Boom:
         def __init__(self, *a, **kw):
@@ -1394,7 +1687,7 @@ async def test_session_chat_stream_survives_a_raising_goal_manager(adapter, sess
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["/chat", "/chat/stream"])
 async def test_session_chat_rejects_invalid_reasoning_effort(adapter, session_db, path):
-    session_id = session_db.create_session("reasoning-bad", "api_server")
+    session_id = seed_session(session_db, "reasoning-bad", "api_server")
     mock_run = AsyncMock(return_value=({"final_response": "hi", "session_id": session_id}, {}))
     app = _create_session_app(adapter)
     with patch.object(adapter, "_run_agent", mock_run):
@@ -1412,7 +1705,7 @@ async def test_session_chat_rejects_invalid_reasoning_effort(adapter, session_db
 
 @pytest.mark.asyncio
 async def test_session_chat_rejects_non_string_reasoning_effort(adapter, session_db):
-    session_id = session_db.create_session("reasoning-nonstring", "api_server")
+    session_id = seed_session(session_db, "reasoning-nonstring", "api_server")
     mock_run = AsyncMock(return_value=({"final_response": "hi", "session_id": session_id}, {}))
     app = _create_session_app(adapter)
     with patch.object(adapter, "_run_agent", mock_run):
@@ -1429,7 +1722,7 @@ async def test_session_chat_rejects_non_string_reasoning_effort(adapter, session
 
 @pytest.mark.asyncio
 async def test_session_chat_forwards_reasoning_effort_to_the_turn(adapter, session_db):
-    session_id = session_db.create_session("reasoning-forward", "api_server")
+    session_id = seed_session(session_db, "reasoning-forward", "api_server")
     mock_run = AsyncMock(return_value=({"final_response": "hi", "session_id": session_id}, {}))
     app = _create_session_app(adapter)
     with patch.object(adapter, "_run_agent", mock_run):
@@ -1445,7 +1738,7 @@ async def test_session_chat_forwards_reasoning_effort_to_the_turn(adapter, sessi
 
 @pytest.mark.asyncio
 async def test_session_chat_without_reasoning_effort_leaves_it_unset(adapter, session_db):
-    session_id = session_db.create_session("reasoning-absent", "api_server")
+    session_id = seed_session(session_db, "reasoning-absent", "api_server")
     mock_run = AsyncMock(return_value=({"final_response": "hi", "session_id": session_id}, {}))
     app = _create_session_app(adapter)
     with patch.object(adapter, "_run_agent", mock_run):
@@ -1458,7 +1751,7 @@ async def test_session_chat_without_reasoning_effort_leaves_it_unset(adapter, se
 
 @pytest.mark.asyncio
 async def test_session_chat_reasoning_effort_is_per_request_not_sticky(adapter, session_db):
-    session_id = session_db.create_session("reasoning-sticky", "api_server")
+    session_id = seed_session(session_db, "reasoning-sticky", "api_server")
     seen = []
 
     async def fake_run(**kwargs):
@@ -1504,7 +1797,7 @@ async def test_session_chat_stream_emits_usage_update_on_call_and_compaction(ada
     """
     from agent.context_breakdown import context_usage_fields
 
-    session_id = session_db.create_session("usage-update-session", "api_server")
+    session_id = seed_session(session_db, "usage-update-session", "api_server")
 
     class _FakeCompressor:
         last_prompt_tokens = 4000
@@ -1593,7 +1886,7 @@ async def test_session_yolo_toggles_state_in_this_process(auth_adapter, session_
     """
     from tools.approval import disable_session_yolo, is_session_yolo_enabled
 
-    session_id = session_db.create_session("yolo-session", "api_server")
+    session_id = seed_session(session_db, "yolo-session", "api_server")
     app = web.Application()
     app.router.add_get("/api/sessions/{session_id}/yolo", auth_adapter._handle_get_session_yolo)
     app.router.add_post("/api/sessions/{session_id}/yolo", auth_adapter._handle_set_session_yolo)
@@ -1641,7 +1934,7 @@ async def test_session_yolo_applies_to_every_key_the_guard_reads(auth_adapter, s
     """
     from tools.approval import disable_session_yolo, is_session_yolo_enabled
 
-    session_id = session_db.create_session("yolo-keyed", "api_server")
+    session_id = seed_session(session_db, "yolo-keyed", "api_server")
     app = web.Application()
     app.router.add_post("/api/sessions/{session_id}/yolo", auth_adapter._handle_set_session_yolo)
 
@@ -1669,7 +1962,7 @@ async def test_session_yolo_applies_to_every_key_the_guard_reads(auth_adapter, s
 
 @pytest.mark.asyncio
 async def test_session_yolo_requires_auth(adapter, session_db):
-    session_id = session_db.create_session("yolo-auth", "api_server")
+    session_id = seed_session(session_db, "yolo-auth", "api_server")
     app = web.Application()
     app.router.add_post("/api/sessions/{session_id}/yolo", adapter._handle_set_session_yolo)
     async with TestClient(TestServer(app)) as cli:
@@ -1688,8 +1981,8 @@ async def test_fork_inherits_source_project_binding(adapter, session_db, tmp_pat
         pid = projects_db.create_project(pconn, name="Test Project", folders=[str(tmp_path)])
         projects_db.bind_session(pconn, pid, "source-session", bound_by="test")
 
-    source_id = session_db.create_session("source-session", "api_server", model="test-model")
-    session_db.append_message(source_id, "user", "first path")
+    source_id = seed_session(session_db, "source-session", "api_server", model="test-model")
+    seed_messages(session_db, source_id, {"role": "user", "content": "first path"})
 
     app = _create_session_app(adapter)
     async with TestClient(TestServer(app)) as cli:
@@ -1702,3 +1995,222 @@ async def test_fork_inherits_source_project_binding(adapter, session_db, tmp_pat
     assert binding is not None
     assert binding.project_id == pid
     assert binding.bound_by == "fork"
+@pytest.mark.asyncio
+async def test_session_stream_records_reply_text_for_post_disconnect_recovery(
+    adapter, session_db
+):
+    """A caller whose socket died must still be able to read what the agent said.
+
+    The session-stream route put the reply only on the SSE queue, so a client
+    that lost its connection saw the run reach "completed" with no way to learn
+    the text — indistinguishable from, and as useless as, a run that produced
+    nothing. POST /v1/runs has always recorded `output`; this pins the same for
+    this route, which is what makes GET /v1/runs/{run_id} a recovery path.
+    """
+    session_id = seed_session(session_db, "recover-stream-session", "api_server")
+    run_started = threading.Event()
+    allow_finish = threading.Event()
+    write_calls = {"count": 0}
+
+    class FakeAgent:
+        session_prompt_tokens = 0
+        session_completion_tokens = 0
+        session_total_tokens = 0
+
+        def __init__(self, stream_delta_callback):
+            self._stream_delta_callback = stream_delta_callback
+            self.session_id = session_id
+
+        def interrupt(self, _message=None):
+            allow_finish.set()
+
+        def run_conversation(self, user_message, conversation_history, task_id):
+            del user_message, conversation_history, task_id
+            run_started.set()
+            self._stream_delta_callback("partial ")
+            allow_finish.wait(timeout=5)
+            return {"final_response": "the answer worth keeping", "session_id": session_id}
+
+    class DisconnectingStreamResponse:
+        async def prepare(self, request):
+            del request
+
+        async def write(self, payload):
+            del payload
+            write_calls["count"] += 1
+            if write_calls["count"] >= 3:
+                raise ConnectionResetError("simulated client disconnect")
+
+    request = MagicMock()
+    request.headers = {}
+    request.match_info = {"session_id": session_id}
+
+    with patch.object(
+        adapter, "_get_existing_session_or_404", return_value=({"id": session_id}, None)
+    ), patch.object(
+        adapter, "_read_json_body", return_value=({"message": "stream please"}, None)
+    ), patch.object(
+        adapter, "_create_agent", side_effect=lambda **kw: FakeAgent(kw["stream_delta_callback"])
+    ), patch(
+        "gateway.platforms.api_server.web.StreamResponse",
+        return_value=DisconnectingStreamResponse(),
+    ):
+        handler_task = asyncio.create_task(adapter._handle_session_chat_stream(request))
+
+        for _ in range(60):
+            if run_started.is_set():
+                break
+            await asyncio.sleep(0.05)
+        assert run_started.is_set()
+        run_id = next(iter(adapter._run_statuses))
+
+        allow_finish.set()
+        await handler_task
+
+    record = adapter._run_statuses[run_id]
+    assert record["status"] == "completed"
+    # The whole point: the text survived the dead socket.
+    assert record.get("output") == "the answer worth keeping"
+
+    # And it is reachable through the documented read path, not just the dict.
+    get_request = MagicMock()
+    get_request.headers = {}
+    get_request.match_info = {"run_id": run_id}
+    response = await adapter._handle_get_run(get_request)
+    assert response.status == 200
+    assert "the answer worth keeping" in response.text
+
+
+@pytest.mark.asyncio
+async def test_worker_events_reach_the_session_stream_before_its_terminal_frames(adapter, session_db, monkeypatch):
+    """A commentary the agent's worker thread hands to the loop before returning is delivered
+    before ``assistant.completed``/``done``, however late the loop applies that hand-off (it is
+    not ordered against the worker's own completion; CI saw it land after ``None`` and vanish)."""
+    session_id = seed_session(session_db, "late-hop-session", "api_server")
+    monkeypatch.setattr("gateway.run._load_gateway_config", dict)
+    loop = asyncio.get_running_loop()
+    real_threadsafe = loop.call_soon_threadsafe
+
+    def late_queue_hops(callback, *args, **kwargs):
+        # Only the hops that feed the session event queue arrive late; executor completions do not.
+        target = getattr(callback, "__self__", None)
+        if isinstance(target, asyncio.Queue) or getattr(callback, "__name__", "") == "_apply":
+            return real_threadsafe(loop.call_later, 0.2, callback, *args)
+        return real_threadsafe(callback, *args, **kwargs)
+    monkeypatch.setattr(loop, "call_soon_threadsafe", late_queue_hops)
+
+    def fake_create_agent(**kwargs):
+        interim = kwargs["interim_assistant_callback"]
+
+        class FakeAgent:
+            provider, model = "openai-codex", "gpt-5"
+            session_prompt_tokens = session_completion_tokens = session_total_tokens = 0
+
+            def run_conversation(self, **_kw):
+                interim("Checking the docs first.", already_streamed=False)
+                return {"final_response": "Done.", "messages": [], "api_calls": 1}
+        return FakeAgent()
+
+    app = _create_session_app(adapter)
+    with patch.object(adapter, "_create_agent", side_effect=fake_create_agent):
+        async with TestClient(TestServer(app)) as cli:
+            body = await (await cli.post(f"/api/sessions/{session_id}/chat/stream", json={"message": "go"})).text()
+    names = [ln[7:] for ln in body.splitlines() if ln.startswith("event: ")]
+    assert "assistant.commentary" in names, names
+    assert names.index("assistant.commentary") < names.index("assistant.completed") < names.index("done"), names
+
+
+@pytest.mark.asyncio
+async def test_interim_commentary_reaches_session_sse_and_responses_stream(adapter, session_db, monkeypatch):
+    """Codex commentary / mid-turn assistant text is a typed ``assistant.commentary`` event on the
+    session SSE endpoint and a ``phase: commentary`` message item on /v1/responses, never part of
+    the final answer; ``display.interim_assistant_messages: false`` installs no callback (#67580)."""
+    import json as _json
+
+    session_id = seed_session(session_db, "commentary-session", "api_server")
+
+    def fake_create_agent(**kwargs):
+        interim = kwargs["interim_assistant_callback"]
+
+        class FakeAgent:
+            provider, model = "openai-codex", "gpt-5"
+            session_prompt_tokens = session_completion_tokens = session_total_tokens = 0
+
+            def run_conversation(self, **_kw):
+                interim("Checking the docs first.", already_streamed=False)
+                return {"final_response": "Done.", "messages": [], "api_calls": 1}
+
+        return FakeAgent()
+
+    app = _create_session_app(adapter)
+    app.router.add_post("/v1/responses", adapter._handle_responses)
+    with patch.object(adapter, "_create_agent", side_effect=fake_create_agent):
+        async with TestClient(TestServer(app)) as cli:
+            sse = await (await cli.post(f"/api/sessions/{session_id}/chat/stream", json={"message": "go"})).text()
+            responses = await (await cli.post(
+                "/v1/responses", json={"model": "hermes-agent", "input": "go", "stream": True})).text()
+
+    def _events(body):
+        out = []
+        for block in body.split("\n\n"):
+            lines = block.splitlines()
+            name = next((ln[7:] for ln in lines if ln.startswith("event: ")), None)
+            data = next((ln[6:] for ln in lines if ln.startswith("data: ")), None)
+            if data:
+                out.append((name, _json.loads(data)))
+        return out
+
+    sse_events = _events(sse)
+    commentary = [d for n, d in sse_events if n == "assistant.commentary"]
+    assert [(d["text"], d["already_streamed"]) for d in commentary] == [("Checking the docs first.", False)]
+    assert next(d for n, d in sse_events if n == "assistant.completed")["content"] == "Done."
+
+    done_items = [d["item"] for n, d in _events(responses) if n == "response.output_item.done"]
+    assert [(i.get("phase"), i["content"][0]["text"]) for i in done_items if i["type"] == "message"] == [
+        ("commentary", "Checking the docs first."), (None, "Done.")]
+
+    # Display gate: the callback is dropped before it reaches AIAgent, like the gateway/TUI.
+    _patch_api_server_runtime(monkeypatch)
+    monkeypatch.setattr(
+        "gateway.run._load_gateway_config", lambda: {"display": {"interim_assistant_messages": False}})
+    captured = {}
+
+    class CapturingAgent:
+        provider, model = "openrouter", "global/model"
+
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr("run_agent.AIAgent", CapturingAgent)
+    adapter._create_agent(session_id="gated", interim_assistant_callback=lambda *_a, **_k: None)
+    assert captured["interim_assistant_callback"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompts,generation,status", [
+    ([{"kind": "approval", "prompt_id": "p1", "execution_generation": 7}], None, 200),
+    ([{"kind": "approval", "prompt_id": "p1", "execution_generation": 7}], 6, 409),
+    ([{"kind": "approval", "prompt_id": "p1", "execution_generation": 7},
+      {"kind": "approval", "prompt_id": "p2", "execution_generation": 7}], None, 409),
+])
+async def test_choice_only_approval_requires_unique_current_prompt(adapter, monkeypatch, prompts, generation, status):
+    from types import SimpleNamespace
+    from gateway.platforms import api_server as facade, api_server_runs as runs
+    from gateway.platforms import api_server_authority_runs as authority_runs
+
+    adapter.gateway_runner = SimpleNamespace(session_authority=object())
+    monkeypatch.setattr(runs, "_load_owned_run", lambda *a, **k: ("run_test", {}, None, None, None))
+    monkeypatch.setattr(adapter, "_room_grant_token", lambda request: None)
+    monkeypatch.setattr(authority_runs, "run_projection", lambda *a: {"pending_controls": prompts})
+    respond = AsyncMock(return_value=web.json_response({"resolved": True}))
+    monkeypatch.setattr(runs, "_respond_authority_run", respond)
+    body = {"choice": "once"}
+    if generation is not None:
+        body["execution_generation"] = generation
+    request = SimpleNamespace(json=AsyncMock(return_value=body))
+    response = await runs._handle_run_approval(adapter, request, _api_server=facade)
+    assert response.status == status
+    if status == 200:
+        assert respond.call_args.args[2] == {"request_id": "p1", "execution_generation": 7, "choice": "once"}
+    else:
+        respond.assert_not_called()

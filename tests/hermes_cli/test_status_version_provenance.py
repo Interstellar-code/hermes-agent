@@ -51,6 +51,22 @@ def test_on_disk_version_is_read_from_the_package_file(tmp_path, monkeypatch):
         "release_date": "2099.1.1",
     }
 
+def test_lazy_install_stamp_changes_do_not_change_running_version(tmp_path, monkeypatch):
+    fake_module = _write_init(tmp_path, "unused", "2099.1.1")
+    (tmp_path / "hermes_cli" / "__init__.py").write_text(
+        '__version__: str\n__release_date__ = "2099.1.1"\n', encoding="utf-8")
+    monkeypatch.setattr(_provenance, "__file__", str(fake_module))
+    monkeypatch.setattr(_provenance, "_project_root", lambda: tmp_path)
+    monkeypatch.setattr(_provenance, "_RUNTIME_VERSION", "1.0")
+    monkeypatch.setattr(_provenance, "_head_sha", lambda _root: None)
+    import hermes_cli.steward as steward
+    monkeypatch.setattr(steward, "read_install_stamp", lambda _root: {"baseVersion": "2.0"})
+    fields = _provenance.version_provenance(_provenance.on_disk_version())
+    assert fields["runtime_version"] == "1.0"
+    assert fields["installed_version"] == "2.0"
+    assert fields["restart_required"] is True
+    assert fields["restart_reason"] == "version"
+
 
 def test_files_moving_to_B_does_not_claim_B_is_active(tmp_path, monkeypatch):
     """THE regression: process at A, disk at B, response must not claim B.
@@ -61,8 +77,8 @@ def test_files_moving_to_B_does_not_claim_B_is_active(tmp_path, monkeypatch):
     """
     fake_module = _write_init(tmp_path, "0.19.8", "2026.7.30")
     monkeypatch.setattr(_provenance, "__file__", str(fake_module))
-    monkeypatch.setattr(_pkg, "__version__", "0.19.0")
-    monkeypatch.setattr(_pkg, "__release_date__", "2026.7.26")
+    monkeypatch.setattr(_provenance, "_RUNTIME_VERSION", "0.19.0")
+    monkeypatch.setattr(_provenance, "_RUNTIME_RELEASE_DATE", "2026.7.26")
     _reset_cache()
 
     fields = _provenance.version_provenance(_provenance.on_disk_version())
@@ -76,7 +92,7 @@ def test_files_moving_to_B_does_not_claim_B_is_active(tmp_path, monkeypatch):
 def test_matching_versions_do_not_ask_for_a_restart(tmp_path, monkeypatch):
     fake_module = _write_init(tmp_path, "0.19.8", "2026.7.30")
     monkeypatch.setattr(_provenance, "__file__", str(fake_module))
-    monkeypatch.setattr(_pkg, "__version__", "0.19.8")
+    monkeypatch.setattr(_provenance, "_RUNTIME_VERSION", "0.19.8")
     _reset_cache()
 
     fields = _provenance.version_provenance(_provenance.on_disk_version())
@@ -138,7 +154,7 @@ def test_code_moving_without_a_version_bump_still_requires_restart(
     """
     fake_module = _write_init(tmp_path, "0.19.8", "2026.7.30")
     monkeypatch.setattr(_provenance, "__file__", str(fake_module))
-    monkeypatch.setattr(_pkg, "__version__", "0.19.8")  # version did NOT move
+    monkeypatch.setattr(_provenance, "_RUNTIME_VERSION", "0.19.8")
     monkeypatch.setitem(_provenance._RUNTIME_COMMIT_CACHE, "value", "a" * 40)
     monkeypatch.setattr(_provenance, "_head_sha", lambda _root: "b" * 40)
     _reset_cache()
@@ -153,7 +169,7 @@ def test_code_moving_without_a_version_bump_still_requires_restart(
 def test_same_commit_and_version_needs_no_restart(tmp_path, monkeypatch):
     fake_module = _write_init(tmp_path, "0.19.8", "2026.7.30")
     monkeypatch.setattr(_provenance, "__file__", str(fake_module))
-    monkeypatch.setattr(_pkg, "__version__", "0.19.8")
+    monkeypatch.setattr(_provenance, "_RUNTIME_VERSION", "0.19.8")
     monkeypatch.setitem(_provenance._RUNTIME_COMMIT_CACHE, "value", "a" * 40)
     monkeypatch.setattr(_provenance, "_head_sha", lambda _root: "a" * 40)
     _reset_cache()
@@ -167,7 +183,7 @@ def test_non_git_install_is_unknown_not_stale(tmp_path, monkeypatch):
     """No SHA on either side must not read as "restart" forever."""
     fake_module = _write_init(tmp_path, "0.19.8", "2026.7.30")
     monkeypatch.setattr(_provenance, "__file__", str(fake_module))
-    monkeypatch.setattr(_pkg, "__version__", "0.19.8")
+    monkeypatch.setattr(_provenance, "_RUNTIME_VERSION", "0.19.8")
     monkeypatch.setitem(_provenance._RUNTIME_COMMIT_CACHE, "value", None)
     monkeypatch.setattr(_provenance, "_head_sha", lambda _root: None)
     _reset_cache()
@@ -181,7 +197,7 @@ def test_version_signal_is_reported_even_when_both_moved(tmp_path, monkeypatch):
     """A real release moves both; name the version, it is the useful one."""
     fake_module = _write_init(tmp_path, "0.19.8", "2026.7.30")
     monkeypatch.setattr(_provenance, "__file__", str(fake_module))
-    monkeypatch.setattr(_pkg, "__version__", "0.19.0")
+    monkeypatch.setattr(_provenance, "_RUNTIME_VERSION", "0.19.0")
     monkeypatch.setitem(_provenance._RUNTIME_COMMIT_CACHE, "value", "a" * 40)
     monkeypatch.setattr(_provenance, "_head_sha", lambda _root: "b" * 40)
     _reset_cache()

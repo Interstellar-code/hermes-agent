@@ -7,10 +7,13 @@ provider as a primary chat: matrix-memory's ``skip_contexts`` and
 
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
+from agent.agent_init_memory_provider import _memory_provider_init_kwargs
+from agent.agent_init_params import _GATEWAY_IDENTITY_PARAMS
 from tests.agent.test_memory_provider_init import RecordingMemoryProvider
 
 
@@ -130,21 +133,25 @@ def _matrix_memory_turn(build_agent, data_dir, *, explicit_remember=False):
     provider = load_memory_provider("matrix-memory")
     if provider is None:
         pytest.skip("matrix-memory submodule not checked out")
-    agent = build_agent(provider)
-    try:
-        agent._sync_external_memory_for_turn(
-            original_user_message="[SYSTEM: scheduled cron job] If there is genuinely nothing new, say so.",
-            final_response="Nothing new today from the feed.", interrupted=False,
-        )
-        agent._memory_manager.flush_pending(timeout=30)
-        rows_after_sync = _working_memory_rows(data_dir)
-        reply = None
-        if explicit_remember:
-            reply = agent._memory_manager.handle_tool_call(
-                "mnemosyne_remember", {"content": "Weekly B1 recap: Konjunktiv II, Passiv"})
-        return provider._agent_context, rows_after_sync, reply
-    finally:
-        agent.close()
+    from mnemosyne.core.config import MnemosyneConfig
+
+    # Mnemosyne's config is process-global; do not reuse another test's data directory.
+    with patch.object(MnemosyneConfig, "_instance", None):
+        agent = build_agent(provider)
+        try:
+            agent._sync_external_memory_for_turn(
+                original_user_message="[SYSTEM: scheduled cron job] If there is genuinely nothing new, say so.",
+                final_response="Nothing new today from the feed.", interrupted=False,
+            )
+            agent._memory_manager.flush_pending(timeout=30)
+            rows_after_sync = _working_memory_rows(data_dir)
+            reply = None
+            if explicit_remember:
+                reply = agent._memory_manager.handle_tool_call(
+                    "mnemosyne_remember", {"content": "Weekly B1 recap: Konjunktiv II, Passiv"})
+            return provider._agent_context, rows_after_sync, reply
+        finally:
+            agent.close()
 
 
 @pytest.fixture
@@ -152,6 +159,10 @@ def data_dir(tmp_path, monkeypatch):
     d = tmp_path / "mnemosyne"
     d.mkdir()
     monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(d))
+    # The pinned engine seeds a legacy full-skip default that includes cron.
+    # Set the passive policy explicitly rather than depending on that default.
+    monkeypatch.setenv("MNEMOSYNE_SKIP_CONTEXTS", "flush,subagent,background,skill_loop")
+    monkeypatch.setenv("MNEMOSYNE_PASSIVE_SKIP_CONTEXTS", "cron")
     return d
 
 
@@ -166,6 +177,16 @@ def test_cron_run_skips_passive_writes_but_keeps_explicit_tools(data_dir):
     assert _working_memory_rows(data_dir) == 1
 
 
+def test_cron_explicit_full_skip_still_disables_tools(data_dir, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_SKIP_CONTEXTS", "cron,flush,subagent,background,skill_loop")
+    context, rows_after_sync, reply = _matrix_memory_turn(
+        lambda p: _construct_cron(p, "matrix-memory"), data_dir, explicit_remember=True)
+    assert context == "cron"
+    assert rows_after_sync == 0
+    assert '"memory_unavailable"' in reply
+    assert _working_memory_rows(data_dir) == 0
+
+
 def test_primary_run_does_write_working_memory_control(data_dir):
     """Control: the same turn on a primary agent IS stored under data_dir, so 0 rows above
     means skipped, not "wrote somewhere this test does not look"."""
@@ -173,3 +194,54 @@ def test_primary_run_does_write_working_memory_control(data_dir):
         lambda p: _build(p, "matrix-memory", skip_memory=False, platform="cli", session_id="s-primary"), data_dir)
     assert context == "primary"
     assert rows_after_sync > 0
+
+
+def _fake_agent():
+    """The attribute surface ``_memory_provider_init_kwargs`` reads."""
+    return SimpleNamespace(
+        session_id="sess-80646", _session_db=None, _emit_warning=None, _emit_status=None,
+        session_cwd=None, **{f"_{name}": None for name in _GATEWAY_IDENTITY_PARAMS},
+    )
+
+
+@pytest.mark.parametrize(
+    ("platform", "expected"),
+    [("cron", "cron"), ("subagent", "subagent"), ("telegram", "primary"), (None, "primary")],
+)
+def test_agent_context_follows_the_platform(platform, expected):
+    assert _memory_provider_init_kwargs(_fake_agent(), platform)["agent_context"] == expected
+
+
+class _Store:
+    def __init__(self, rows, answered=()):
+        self.rows, self.answered = rows, set(answered)
+
+    def get_session_list_row(self, session_id):
+        return self.rows.get(session_id)
+
+    def latest_message_row_id(self, session_id, *, role="user", require_text=True):
+        return 7 if role == "assistant" and session_id in self.answered else None
+
+    def get_session_title(self, session_id):
+        return None
+
+
+@pytest.mark.parametrize(
+    ("rows", "answered", "expected"),
+    [
+        ({"sess-80646": {"message_count": 12}}, {"sess-80646"}, (True, 12)),  # continuing a stored transcript
+        ({"sess-80646": {"message_count": 1}}, (), (False, 1)),   # TUI stored the prompt being submitted
+        ({"sess-80646": {"message_count": 0}}, (), (False, 0)),   # row created, nothing said yet
+        ({}, (), (False, 0)),                                     # new session id (subagent, cron run)
+    ],
+)
+def test_initialize_is_told_whether_it_continues_a_stored_session(rows, answered, expected):
+    agent = _fake_agent()
+    agent._session_db = _Store(rows, answered)
+    kwargs = _memory_provider_init_kwargs(agent, "telegram")
+    assert (kwargs["resumed"], kwargs["message_count"]) == expected
+
+
+def test_no_session_store_reads_as_a_new_session():
+    kwargs = _memory_provider_init_kwargs(_fake_agent(), "cli")
+    assert (kwargs["resumed"], kwargs["message_count"]) == (False, 0)

@@ -31,11 +31,10 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-import hermes_state
 from gateway.config import PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter
-from hermes_constants import get_hermes_home
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
 from tools import approval as approval_mod
 
 
@@ -48,9 +47,9 @@ AUTH = {"Authorization": "Bearer test-key"}
 
 
 @pytest.fixture
-def session_db(monkeypatch, _isolate_hermes_home):
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", get_hermes_home() / "state.db")
-    db = SessionDB()
+def session_db(_isolate_hermes_home, api_store):
+    db = open_persistence(profile_scope())
+    api_store(db)
     try:
         yield db
     finally:
@@ -165,8 +164,8 @@ async def _start_stream(cli, session_id: str, message: str = "go"):
 
 @pytest.mark.asyncio
 async def test_sessions_stream_run_is_stoppable_and_interrupts_the_agent(adapter, session_db):
-    session_id = session_db.create_session("stoppable", "api_server")
-    agent, ready, _interrupted, _release = _slow_agent()
+    session_id = seed_session(session_db, "stoppable", "api_server")
+    agent, _ready, _interrupted, _release = _slow_agent()
 
     async with TestClient(TestServer(_app(adapter))) as cli:
         with patch.object(adapter, "_create_agent", return_value=agent):
@@ -212,7 +211,7 @@ async def test_stop_before_the_agent_exists_is_accepted_and_prevents_the_turn(ad
     memory provider). POST /v1/runs covers that gap by registering its task up
     front; the sessions stream now does the same.
     """
-    session_id = session_db.create_session("pre-agent", "api_server")
+    session_id = seed_session(session_db, "pre-agent", "api_server")
     gate = asyncio.Event()
     real_history = adapter._conversation_history_for_session
 
@@ -247,7 +246,7 @@ async def test_stop_before_the_agent_exists_is_accepted_and_prevents_the_turn(ad
 
 @pytest.mark.asyncio
 async def test_registry_is_released_on_success(adapter, session_db):
-    session_id = session_db.create_session("clean-success", "api_server")
+    session_id = seed_session(session_db, "clean-success", "api_server")
     agent = MagicMock()
     agent.run_conversation.return_value = {"final_response": "done"}
     agent.session_prompt_tokens = 1
@@ -274,7 +273,7 @@ async def test_registry_is_released_on_success(adapter, session_db):
 
 @pytest.mark.asyncio
 async def test_registry_is_released_when_the_agent_raises(adapter, session_db):
-    session_id = session_db.create_session("clean-exception", "api_server")
+    session_id = seed_session(session_db, "clean-exception", "api_server")
     agent = MagicMock()
     agent.run_conversation.side_effect = RuntimeError("boom")
     agent.session_prompt_tokens = 0
@@ -304,8 +303,8 @@ async def test_disconnect_keeps_the_run_stoppable_then_releases_it(adapter, sess
     monkeypatch.setattr(
         "gateway.platforms.api_server.CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS", 0.05
     )
-    session_id = session_db.create_session("disconnect-stop", "api_server")
-    agent, ready, _interrupted, _release = _slow_agent()
+    session_id = seed_session(session_db, "disconnect-stop", "api_server")
+    agent, _ready, _interrupted, _release = _slow_agent()
 
     async with TestClient(TestServer(_app(adapter))) as cli:
         with patch.object(adapter, "_create_agent", return_value=agent):
@@ -352,7 +351,7 @@ async def test_stop_during_an_approval_wait_leaves_no_orphan(adapter, session_db
     releases it within ~1s and drops its own queue entry. Nothing may be left
     behind in the approval registries or the run's approval bookkeeping.
     """
-    session_id = session_db.create_session("stop-approval", "api_server")
+    session_id = seed_session(session_db, "stop-approval", "api_server")
     seen: dict = {}
     agent = MagicMock()
     agent.session_prompt_tokens = 0
@@ -432,8 +431,8 @@ async def test_double_stop_is_idempotent(adapter, session_db):
     registered for the second call. Once it is gone, stop 404s — the
     "already finished" case, pinned separately.
     """
-    session_id = session_db.create_session("double-stop", "api_server")
-    agent, ready, _interrupted, release = _slow_agent(honours_interrupt=False)
+    session_id = seed_session(session_db, "double-stop", "api_server")
+    agent, _ready, _interrupted, release = _slow_agent(honours_interrupt=False)
 
     async with TestClient(TestServer(_app(adapter))) as cli:
         with patch.object(adapter, "_create_agent", return_value=agent):
@@ -474,10 +473,10 @@ async def test_wedged_stop_is_reported_not_force_cancelled(adapter, session_db):
     stopped honouring it, and the run keeps its concurrency slot until it
     genuinely returns.
     """
-    session_id = session_db.create_session("wedged", "api_server")
+    session_id = seed_session(session_db, "wedged", "api_server")
     adapter._RUN_STOP_WEDGED_SECONDS = 0.05
     # Ignores interrupt() entirely — the non-interrupt-aware tool case.
-    agent, ready, _interrupted, release = _slow_agent(honours_interrupt=False)
+    agent, _ready, _interrupted, release = _slow_agent(honours_interrupt=False)
 
     async with TestClient(TestServer(_app(adapter))) as cli:
         with patch.object(adapter, "_create_agent", return_value=agent):
@@ -520,7 +519,7 @@ async def test_sessions_stream_run_spends_exactly_one_concurrency_slot(adapter, 
     _run_agent already counts this path via _inflight_agent_runs; the task
     registration exists for stop reachability, not for accounting.
     """
-    session_id = session_db.create_session("one-slot", "api_server")
+    session_id = seed_session(session_db, "one-slot", "api_server")
     agent, ready, _interrupted, release = _slow_agent(honours_interrupt=False)
 
     async with TestClient(TestServer(_app(adapter))) as cli:
