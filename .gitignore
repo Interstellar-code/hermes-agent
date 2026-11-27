@@ -240,7 +240,11 @@ native/fts5_cjk/*.so
 *.log
 CLAUDE.md
 hindsight.py
-.claude/
+.claude/*
+!.claude/skills/
+.claude/skills/*
+!.claude/skills/upstream-sync/
+!.claude/skills/release/
 cache/
 
 # Serena MCP project cache (15M of cache/, memories/, project state).
