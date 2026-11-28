@@ -662,10 +662,11 @@ is_official_repo() {
         | grep -Eq '^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)nousresearch/hermes-agent(\.git)?/?$'
 }
 
-# The latest published stable release (vX.Y.Z), the release `hermes update` resolves for the
-# stable channel. github.com's /releases/latest redirect answers when the API quota is spent, and
-# origin's highest vX.Y.Z tag (final tags are pushed by the publication run) when github.com's web
-# endpoints are unreachable but git is not. $1 is the origin URL. Prints nothing when none answers.
+# The latest published stable release (vX.Y.Z or a fork's vX.Y.Z.fork.N), the release `hermes
+# update` resolves for the stable channel. github.com's /releases/latest redirect answers when the
+# API quota is spent, and origin's highest such tag (final tags are pushed by the publication run)
+# when github.com's web endpoints are unreachable but git is not. $1 is the origin URL; prints
+# nothing when none answers.
 latest_stable_release() {
     local tag
     tag="$(curl -fsSL --connect-timeout 5 --max-time 20 -H 'Accept: application/vnd.github+json' \
@@ -677,14 +678,17 @@ latest_stable_release() {
             | tr -d '\r' | sed -n 's#^[Ll]ocation:.*/releases/tag/\([^/]*\)$#\1#p' | tail -n 1)"
     fi
     if ! valid_stable_tag "$tag"; then
+        # Rank a fork tag as its upstream version plus the ordinal, so sort -V compares one
+        # uniform four-part shape (vX.Y.Z.fork.N -> vX.Y.Z.N, plain vX.Y.Z -> vX.Y.Z.0).
         tag="$(git ls-remote --tags --refs "$1" 'refs/tags/v*' 2>/dev/null | sed 's#.*refs/tags/##' \
-            | grep -E '^v(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | sort -V | tail -n 1)"
+            | grep -E '^v(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.fork\.[1-9][0-9]*)?$' \
+            | awk -F'\.fork\.' '{ print $1 "." ($2 + 0) "\t" $0 }' | sort -V | tail -n 1 | cut -f 2)"
     fi
     if valid_stable_tag "$tag"; then printf '%s' "$tag"; fi
 }
-# Same shape as hermes_cli.update_channel.STABLE_TAG_RE.
+# Stable (vX.Y.Z) or fork (vX.Y.Z.fork.N, N >= 1) tag; see FORK_TAG_RE in hermes_cli.update_channel.
 valid_stable_tag() {
-    printf '%s' "$1" | grep -Eq '^v(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+    printf '%s' "$1" | grep -Eq '^v(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.fork\.[1-9][0-9]*)?$'
 }
 
 # The stable release this run installs, nothing to follow the branch, or "-" when stable applies

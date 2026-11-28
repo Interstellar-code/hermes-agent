@@ -79,6 +79,14 @@ STABLE_TAG_RE = re.compile(rf"^v{_VERSION_CORE}$")
 # macOS feed), so the first prefix-shaped canary can order itself after them and replace them.
 _LEGACY_CANARY_TAG_RE = re.compile(rf"^v(?P<core>{_VERSION_CORE})\+canary\.(?P<stamp>20\d{{6}}T\d{{6}}Z)$")
 
+# Fork tag: v<upstream stable>.fork.<ordinal>, e.g. v0.23.4.fork.1.
+# The suffix numbers fork cuts of one upstream version.
+# Not part of STABLE_TAG_RE. A fork tag must never
+# reach the stable feed, a Docker stable/latest
+# alias, or the source updater as upstream's release.
+# Ordering strips the suffix via fork_upstream_version().
+FORK_TAG_RE = re.compile(rf"^v(?P<core>{_VERSION_CORE})\.fork\.(?P<ordinal>[1-9]\d*)$")
+
 
 def published_canary_timestamp(tag: Any) -> str | None:
     """The build stamp of a published canary tag of either shape (ordering against old records)."""
@@ -157,6 +165,22 @@ def release_version(tag: Any) -> str | None:
         return value[1:]
     match = _KIND_TAG_RE.fullmatch(value)
     return f"{match['core']}+{match['kind']}.{match['stamp']}" if match else None
+
+
+def fork_ordinal(tag: Any) -> int | None:
+    """The N of a v<upstream>.fork.N tag, else None."""
+    if not isinstance(tag, str):
+        return None
+    match = FORK_TAG_RE.fullmatch(tag.strip())
+    return int(match["ordinal"]) if match else None
+
+
+def fork_upstream_version(tag: Any) -> str | None:
+    """The upstream X.Y.Z a fork tag builds on, else None."""
+    if not isinstance(tag, str):
+        return None
+    match = FORK_TAG_RE.fullmatch(tag.strip())
+    return match["core"] if match else None
 
 
 def canary_tag_for_date(version: str, date_utc: str) -> str:

@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Literal, cast
 
 from hermes_cli.steward import UPDATE_MECHANISMS
-from hermes_cli.update_channel import STABLE_TAG_RE
+from hermes_cli.update_channel import FORK_TAG_RE, STABLE_TAG_RE, fork_upstream_version
 from hermes_cli._startup_fast import project_root_str
 
 
@@ -244,14 +244,28 @@ def _git_version_info(repo_dir: Path, *, include_untracked: bool = False) -> Ver
         for tag in (tags or "").splitlines()
         if STABLE_TAG_RE.fullmatch(tag)
     ]
-    base_version = (
-        max(releases, key=lambda value: tuple(int(part) for part in value.split(".")))
-        if releases else "unknown"
+    # A fork checkout carries fork tags, not upstream's vX.Y.Z tag, so the
+    # stable selector alone would resolve "unknown" on a clean fork clone.
+    # A fork tag names its upstream base, which is the comparable version.
+    fork_releases = [
+        (version, tag)
+        for tag in (tags or "").splitlines()
+        if (version := fork_upstream_version(tag)) is not None
+    ]
+    # Merge both families: a clone can carry an older plain stable tag and a
+    # newer fork tag, and the newer upstream version must win.
+    candidates = [(version, f"v{version}") for version in releases]
+    candidates += fork_releases
+    base_version, base_ref = (
+        max(candidates, key=lambda pair: tuple(int(part) for part in pair[0].split(".")))
+        if candidates else ("unknown", "")
     )
+    # Count from the ref that produced the version: a fork clone carries the
+    # fork tag, never upstream's bare vX.Y.Z tag for the same version.
     distance = _parse_nonnegative(
-        _run_git(repo_dir, "rev-list", "--count", f"v{base_version}..HEAD")
-    ) if releases else None
-    if not releases:
+        _run_git(repo_dir, "rev-list", "--count", f"{base_ref}..HEAD")
+    ) if candidates else None
+    if not candidates:
         base_version, distance = _calver_release_version(repo_dir) or ("unknown", None)
     short_commit = _run_git(repo_dir, "rev-parse", "--short=7", "HEAD")
     if base_version == "unknown" and short_commit:

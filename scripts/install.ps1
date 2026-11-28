@@ -963,7 +963,8 @@ function Get-LatestStableRelease([string]$Origin) {
         return ''
     }
     $repository = $Matches[1]
-    $pattern = '^v(0|[1-9]\d{0,2})\.(0|[1-9]\d*)\.(0|[1-9]\d*)$'  # update_channel.STABLE_TAG_RE
+    # Stable (vX.Y.Z) or fork (vX.Y.Z.fork.N, N >= 1) tag; see FORK_TAG_RE.
+    $pattern = '^v(0|[1-9]\d{0,2})\.(0|[1-9]\d*)\.(0|[1-9]\d*)(\.fork\.[1-9]\d*)?$'
     $tag = ''
     try {
         $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repository/releases/latest" `
@@ -985,7 +986,15 @@ function Get-LatestStableRelease([string]$Origin) {
     if ($tag -cnotmatch $pattern) {
         $tags = @(Invoke-Native { git ls-remote --tags --refs $Origin 'refs/tags/v*' 2>$null } |
             ForEach-Object { "$_" -replace '^.*refs/tags/', '' } | Where-Object { $_ -cmatch $pattern })
-        if ($tags) { $tag = $tags | Sort-Object { [version]$_.Substring(1) } | Select-Object -Last 1 }
+        # Rank a fork tag as its upstream version plus the ordinal, so the sort
+        # compares one uniform four-part shape (vX.Y.Z.fork.N -> vX.Y.Z.N).
+        if ($tags) {
+            $tag = $tags | Sort-Object {
+                $parts = $_ -split '\.fork\.'
+                $ordinal = if ($parts.Count -gt 1) { [int]$parts[1] } else { 0 }
+                [version]"$($parts[0].Substring(1)).$ordinal"
+            } | Select-Object -Last 1
+        }
     }
     if ($tag -cmatch $pattern) { return $tag }
     return ''

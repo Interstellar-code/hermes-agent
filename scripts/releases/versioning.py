@@ -12,7 +12,7 @@ import subprocess
 from functools import cmp_to_key
 from typing import Any
 
-from hermes_cli.update_channel import STABLE_TAG_RE
+from hermes_cli.update_channel import STABLE_TAG_RE, fork_upstream_version
 from scripts.releases.semver import compare
 
 # The legacy CalVer line published up to 0.21.5 (v2026.9.24); the pipeline continues it.
@@ -45,26 +45,41 @@ def published_channel_identity(repository: str, channel: str, *, base_url: str |
 
 
 def published_release_identity(repository: str, run=None) -> tuple[str, str] | None:
-    """The newest published stable GitHub release and its commit, or None.
+    """The newest published stable-or-fork GitHub release and its commit, or None.
 
     Publication makes a release public only after its final tag and draft edits
     read back, so this covers every published release. That includes a release
     that skipped bundles, which never moves the protected channel. A bare
     ``vX.Y.Z`` tag without a published release does not count.
+
+    A fork release (``vX.Y.Z.fork.N``) publishes no protected channel, so without
+    it here the fork derives its next version from ``SEED`` and never advances.
+    Its comparable version is the upstream ``X.Y.Z`` it builds on; the tag itself
+    is used to resolve the commit, since only the fork tag exists on the fork.
     """
     run = run or _gh
     pages = json.loads(run(["gh", "api", "--paginate", "--slurp",
                             f"repos/{repository}/releases?per_page=100"]))
-    versions = [version for page in pages for row in page
-                if isinstance(row, dict) and row.get("draft") is False
-                and row.get("prerelease") is False
-                and (version := version_from_tag(row.get("tag_name")))]
-    if not versions:
+    found = []
+    for page in pages:
+        for row in page:
+            if not isinstance(row, dict):
+                continue
+            if row.get("draft") is not False or row.get("prerelease") is not False:
+                continue
+            tag = row.get("tag_name")
+            version = version_from_tag(tag)
+            if version is None:
+                version = fork_upstream_version(tag)
+                if version is None:
+                    continue
+            found.append((version, tag))
+    if not found:
         return None
-    newest = max(versions, key=cmp_to_key(compare))
-    commit = run(["gh", "api", f"repos/{repository}/commits/v{newest}", "--jq", ".sha"]).strip()
+    newest, tag = max(found, key=cmp_to_key(lambda a, b: compare(a[0], b[0])))
+    commit = run(["gh", "api", f"repos/{repository}/commits/{tag}", "--jq", ".sha"]).strip()
     if not re.fullmatch(r"[a-f0-9]{40}", commit):
-        raise ValueError(f"v{newest} has no valid release commit")
+        raise ValueError(f"{tag} has no valid release commit")
     return newest, commit
 
 

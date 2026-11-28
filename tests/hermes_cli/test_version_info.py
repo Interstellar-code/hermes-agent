@@ -300,3 +300,115 @@ def test_a_timed_out_status_probe_never_strands_index_lock(tmp_path):
     _git_version_info(tmp_path, include_untracked=True)
 
     assert not (tmp_path / ".git" / "index.lock").exists()
+
+
+# --- Fork tags (v<upstream>.fork.N) -----------------------------------------
+
+
+def _git(repo: Path, *args: str) -> str:
+    """Run git in ``repo`` with an isolated HOME and no global identity."""
+    result = subprocess.run(
+        [
+            "git",
+            "-c", "user.email=hermes@example.invalid",
+            "-c", "user.name=Hermes Test",
+            *args,
+        ],
+        cwd=repo,
+        text=True,
+        capture_output=True,
+        check=True,
+        env={"HOME": str(repo.parent), "PATH": os.environ["PATH"]},
+    )
+    return result.stdout.strip()
+
+
+def _commit(repo: Path, name: str) -> None:
+    (repo / "tracked").write_text(f"{name}\n", encoding="utf-8")
+    _git(repo, "add", "tracked")
+    _git(repo, "commit", "-qm", name)
+
+
+def _init_repo(path: Path) -> Path:
+    path.mkdir()
+    _git(path, "init", "-q")
+    _commit(path, "one")
+    return path
+
+
+def _clone_of(origin: Path, dest: Path) -> Path:
+    _git(dest.parent, "clone", "-q", str(origin), str(dest))
+    return dest
+
+
+def _resolve(repo: Path, monkeypatch) -> VersionInfo:
+    """Resolve identity for ``repo`` with no install stamp in the way."""
+    monkeypatch.setattr("hermes_cli.version_info._resolve_stamp_file", lambda: None)
+    monkeypatch.setattr("hermes_cli.version_info._resolve_repo_dir", lambda: repo)
+    _reset_version_info_cache()
+    return get_version_info()
+
+
+def test_fork_only_clone_resolves_the_upstream_base(tmp_path, monkeypatch):
+    """A fork clone carries only v0.23.4.fork.1: it must resolve 0.23.4,
+    never "unknown" as a stable-only selector would."""
+    origin = _init_repo(tmp_path / "origin")
+    _git(origin, "tag", "v0.23.4.fork.1")
+    repo = _clone_of(origin, tmp_path / "clone")
+
+    info = _resolve(repo, monkeypatch)
+
+    assert info.base_version == "0.23.4"
+    assert info.base_version != "unknown"
+    assert info.source == "git"
+
+
+def test_fork_only_clone_counts_from_the_fork_tag(tmp_path, monkeypatch):
+    """Distance counts from the fork tag itself (v0.23.4.fork.1..HEAD is 1
+    after a second commit), never None, and the derived label agrees."""
+    origin = _init_repo(tmp_path / "origin")
+    _git(origin, "tag", "v0.23.4.fork.1")
+    _commit(origin, "two")
+    repo = _clone_of(origin, tmp_path / "clone")
+
+    info = _resolve(repo, monkeypatch)
+
+    # The clone has no ref named v0.23.4, so a wrong base_ref would fail here.
+    assert info.base_version == "0.23.4"
+    assert info.distance == 1
+    short = _git(repo, "rev-parse", "--short=7", "HEAD")
+    assert info.derived_version == f"0.23.4+1.g{short}"
+
+
+def test_plain_stable_clone_still_resolves_its_version(tmp_path, monkeypatch):
+    """The stable path is unchanged: upstream's v0.23.4 still wins."""
+    origin = _init_repo(tmp_path / "origin")
+    _git(origin, "tag", "v0.23.4")
+    repo = _clone_of(origin, tmp_path / "clone")
+
+    info = _resolve(repo, monkeypatch)
+
+    assert info.base_version == "0.23.4"
+    assert info.distance == 0
+
+
+def test_fork_cut_of_a_newer_upstream_beats_an_older_plain_stable(
+    tmp_path, monkeypatch
+):
+    """v0.23.4.fork.1/.fork.2 beside v0.22.0: the 0.23.4 line wins."""
+    origin = _init_repo(tmp_path / "origin")
+    _git(origin, "tag", "v0.22.0")
+    _commit(origin, "two")
+    _git(origin, "tag", "v0.23.4.fork.1")
+    _commit(origin, "three")
+    _git(origin, "tag", "v0.23.4.fork.2")
+    _commit(origin, "four")
+    repo = _clone_of(origin, tmp_path / "clone")
+
+    info = _resolve(repo, monkeypatch)
+
+    # 0.23.4 wins over 0.22.0; a stable-only selector would answer 0.22.0.
+    assert info.base_version == "0.23.4"
+    assert info.derived_version.startswith("0.23.4+")
+    # Counted from a fork tag (1 or 2 commits back), never from v0.22.0 (3).
+    assert info.distance in (1, 2)

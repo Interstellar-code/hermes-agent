@@ -151,6 +151,99 @@ def test_a_newer_published_release_outranks_the_protected_head():
     ) == ("0.21.7", "a" * 40)
 
 
+REPOSITORY = "example/hermes-agent"
+
+
+def _released(tag, **flags):
+    return {"tag_name": tag, "draft": False, "prerelease": False, **flags}
+
+
+def _published_run(releases, commits):
+    """A fake ``gh``: one releases page, then the commit sha keyed by release tag."""
+    def run(argv):
+        if argv[:4] == ["gh", "api", "--paginate", "--slurp"]:
+            assert argv[4] == f"repos/{REPOSITORY}/releases?per_page=100"
+            return json.dumps([releases])
+        assert argv[:2] == ["gh", "api"] and argv[3:] == ["--jq", ".sha"]
+        return commits[argv[2].rsplit("/", 1)[-1]]
+    return run
+
+
+def test_a_fork_release_is_a_published_release():
+    """A fork publishes no protected channel: its own tag is the only head there,
+    and without it the line never advances past the seed."""
+    from scripts.releases.versioning import published_release_identity
+
+    identity = published_release_identity(
+        REPOSITORY,
+        run=_published_run([_released("v0.23.4.fork.1")], {"v0.23.4.fork.1": "b" * 40}),
+    )
+
+    assert identity is not None
+    version, commit = identity
+    assert (version, commit) == ("0.23.4", "b" * 40)
+    assert derive_next_version(published=version, bump="patch") == "0.23.5"
+
+
+def test_a_fork_release_outranks_an_older_plain_release():
+    """The fork tag's upstream version orders against plain tags; the older one never wins."""
+    from scripts.releases.versioning import published_release_identity
+
+    commits = {"v0.22.0": "c" * 40, "v0.23.4.fork.1": "d" * 40}
+    releases = [_released("v0.23.4.fork.1"), _released("v0.22.0")]
+
+    assert published_release_identity(
+        REPOSITORY, run=_published_run(releases, commits),
+    ) == ("0.23.4", "d" * 40)
+    releases.reverse()
+    assert published_release_identity(
+        REPOSITORY, run=_published_run(releases, commits),
+    ) == ("0.23.4", "d" * 40)
+
+
+def test_draft_and_prerelease_fork_releases_are_ignored():
+    """No commit lookup happens for an unpublished fork release: ``commits`` is empty."""
+    from scripts.releases.versioning import published_release_identity
+
+    releases = [
+        _released("v0.24.0.fork.1", draft=True),
+        _released("v0.24.0.fork.2", prerelease=True),
+    ]
+
+    assert published_release_identity(REPOSITORY, run=_published_run(releases, {})) is None
+
+
+def test_the_commit_is_looked_up_at_the_fork_tag_itself():
+    """Only the fork tag exists on the fork, so ``v0.23.4`` would resolve nothing."""
+    from scripts.releases.versioning import published_release_identity
+
+    requested = []
+
+    def run(argv):
+        if argv[:4] == ["gh", "api", "--paginate", "--slurp"]:
+            return json.dumps([[_released("v0.23.4.fork.1")]])
+        requested.append(argv[2])
+        return "e" * 40
+
+    assert published_release_identity(REPOSITORY, run=run) == ("0.23.4", "e" * 40)
+    assert requested == [f"repos/{REPOSITORY}/commits/v0.23.4.fork.1"]
+
+
+def test_a_fork_tag_is_still_not_a_version():
+    """``STABLE_TAG_RE`` stays strict: a fork tag must never reach a stable feed."""
+    assert version_from_tag("v0.23.4.fork.1") is None
+
+
+def test_a_short_commit_sha_is_refused():
+    from scripts.releases.versioning import published_release_identity
+
+    with pytest.raises(ValueError):
+        published_release_identity(
+            REPOSITORY,
+            run=_published_run([_released("v0.23.4.fork.1")], {"v0.23.4.fork.1": "deadbeef"}),
+        )
+
+
 def test_outstanding_attempts_is_the_one_shared_predicate():
     from scripts.releases.versioning import outstanding_attempts
 

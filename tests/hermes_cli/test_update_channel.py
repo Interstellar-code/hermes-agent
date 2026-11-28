@@ -390,3 +390,49 @@ def test_doctor_channel_records_are_read_only(tmp_path, monkeypatch, kind, expec
     assert [(key, reason) for key, _, reason in stale_channel_records(config)] == (
         [(key, expected)] if expected else [])
     assert config == before
+
+@pytest.mark.parametrize("tag,ordinal,core", [
+    ("v0.23.4.fork.1", 1, "0.23.4"),
+    ("v0.23.4.fork.10", 10, "0.23.4"),
+    ("v1.0.0.fork.2", 2, "1.0.0"),
+])
+def test_fork_tag_names_cut_and_upstream_version(tag, ordinal, core):
+    from hermes_cli.update_channel import fork_ordinal, fork_upstream_version
+
+    assert fork_ordinal(tag) == ordinal
+    assert fork_upstream_version(tag) == core
+
+
+@pytest.mark.parametrize("tag", [
+    "v0.23.4",
+    "v0.23.4.fork.0",
+    "v0.23.4.fork",
+    "v0.23.4.fork.1.2",
+    "v2026.11.28",
+    "fork.1",
+])
+def test_fork_tag_grammar_rejects_everything_else(tag):
+    from hermes_cli.update_channel import fork_ordinal, fork_upstream_version
+
+    assert fork_ordinal(tag) is None
+    assert fork_upstream_version(tag) is None
+
+
+@pytest.mark.parametrize("tag", [
+    "v0.23.4.fork.1",
+    "v0.23.4.fork.10",
+    "v0.23.4.fork.0",
+])
+def test_fork_tag_never_passes_the_stable_selector(tag):
+    """A fork tag must not reach the stable feed, the Docker stable/latest
+    alias, or the source updater as if it were upstream's own release."""
+    from hermes_cli.update_channel import STABLE_TAG_RE
+
+    assert STABLE_TAG_RE.fullmatch(tag) is None
+
+
+def test_stable_selector_still_accepts_a_plain_stable_tag():
+    from hermes_cli.update_channel import STABLE_TAG_RE
+
+    assert STABLE_TAG_RE.fullmatch("v0.23.4") is not None
+    assert STABLE_TAG_RE.fullmatch("v2026.11.28") is None
