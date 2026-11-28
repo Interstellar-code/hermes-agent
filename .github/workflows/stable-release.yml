@@ -761,14 +761,15 @@ jobs:
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
           driver: docker  # no builder: imagetools then reads no registry config
-      - name: Log in to Docker Hub for the canary aliases
+      - name: Log in to GHCR for the canary aliases
         if: >-
           ${{ !cancelled() && needs.admit.outputs.policy == 'canary'
           && needs.publish-docker.result == 'success' && needs.publish-canary.result == 'success' }}
         uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Point the canary Docker aliases at this canary
         # Only once the canary itself published: publish-canary already applies the claim's
         # green policy and lanes, so :canary never names an image whose canary was held back.
@@ -835,12 +836,13 @@ jobs:
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
           driver: docker  # no builder: imagetools then reads no registry config
-      - name: Log in to Docker Hub for ordered alias promotion
+      - name: Log in to GHCR for ordered alias promotion
         if: needs.admit.outputs.policy == 'stable'
         uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Reconcile ordered stable publication
         if: needs.admit.outputs.policy == 'stable'
         # The macOS feed merge parses YAML (hermes_yaml -> ruamel); the node toolchain has none.

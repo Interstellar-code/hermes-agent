@@ -517,9 +517,15 @@ def commit_prefix_for(commit: str) -> str:
 
 
 # Public download origin for object keys. CI supplies the authoritative
-# value as CLOUDFLARE_R2_PUBLIC_URL; the documented production origin is the
-# fallback so a local command can still name a page it is about to publish.
-DEFAULT_PUBLIC_URL = "https://hermes-assets.nousresearch.com"
+# value as CLOUDFLARE_R2_PUBLIC_URL; the fallback below is this fork's own
+# tree, so a local command names a page it can actually read.
+#
+# It must NOT be upstream's asset origin: a protected channel record there
+# names `NousResearch/hermes-agent`, and reading it as this fork is a
+# repository-authority mismatch (hermes_cli.release_channels.validate_record).
+# This base serves no channel record, so the read 404s and version derivation
+# falls back to this fork's published GitHub releases.
+DEFAULT_PUBLIC_URL = "https://raw.githubusercontent.com/Interstellar-code/hermes-agent/main"
 
 
 def public_base_url(explicit: str | None = None) -> str:

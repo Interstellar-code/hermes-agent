@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -15,7 +16,11 @@ GIT_SHA = re.compile(r"[a-f0-9]{40}")
 from hermes_cli.update_channel import STABLE_TAG_RE
 from scripts.releases.versioning import parse_attempt_ref
 ARCHES = ("amd64", "arm64")
-IMAGE = "nousresearch/hermes-agent"
+# GHCR for the Interstellar fork. The upstream pipeline pushes Docker Hub's
+# `nousresearch/hermes-agent`; publishing this fork's builds there would write into
+# upstream's namespace. `HERMES_RELEASE_IMAGE` keeps the constant overridable for a
+# fork that provisions a different registry.
+IMAGE = os.environ.get("HERMES_RELEASE_IMAGE") or "ghcr.io/interstellar-code/hermes-agent"
 
 class DockerReleaseError(ValueError):
     """Raised when a phase/manifest violates the staged-release contract."""
