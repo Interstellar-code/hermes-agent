@@ -13,60 +13,61 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_state import SessionDB
+from persistence import SessionId
+from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
 
 
 @pytest.fixture
 def db(tmp_path):
-    return SessionDB(tmp_path / "state.db")
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        yield store
 
 
 class TestAgentIdPersistence:
     def test_persist_and_reload_via_list_sessions_rich(self, db):
-        db.create_session("s-neo", "cli", model_config={"_agent_id": "neo"})
-        rows = db.list_sessions_rich()
+        seed_session(db, "s-neo", "cli", model_config={"_agent_id": "neo"})
+        rows = [entry.as_list_row() for entry in db.sessions.list_sessions(SessionQuery(), SessionWindow(limit=None))]
         assert len(rows) == 1
         assert rows[0]["agent_id"] == "neo"
 
     def test_order_by_last_active_path_projects_agent_id(self, db):
         # The gateway API always uses order_by_last_active=True — cover that
         # SELECT variant too.
-        db.create_session("s-neo", "cli", model_config={"_agent_id": "neo"})
-        rows = db.list_sessions_rich(order_by_last_active=True)
+        seed_session(db, "s-neo", "cli", model_config={"_agent_id": "neo"})
+        rows = [entry.as_list_row() for entry in db.sessions.list_sessions(SessionQuery(order=SessionOrder.LAST_ACTIVE), SessionWindow(limit=None))]
         assert rows[0]["agent_id"] == "neo"
 
     def test_pre_194_row_without_marker_is_none(self, db):
         # Simulates rows created before #194: model_config NULL or present
         # without the _agent_id key. Must read back as None, no crash.
-        db.create_session("s-null-config", "cli")
-        db.create_session("s-no-key", "cli", model_config={"temperature": 0.5})
-        rows = {r["id"]: r for r in db.list_sessions_rich()}
+        seed_session(db, "s-null-config", "cli")
+        seed_session(db, "s-no-key", "cli", model_config={"temperature": 0.5})
+        rows = {r.session.session_id: r.as_list_row() for r in db.sessions.list_sessions(SessionQuery(), SessionWindow(limit=None))}
         assert rows["s-null-config"]["agent_id"] is None
         assert rows["s-no-key"]["agent_id"] is None
 
     def test_get_session_rich_row_projects_agent_id(self, db):
-        db.create_session("s-neo", "cli", model_config={"_agent_id": "neo"})
-        db.create_session("s-legacy", "cli")
-        assert db._get_session_rich_row("s-neo")["agent_id"] == "neo"
-        assert db._get_session_rich_row("s-legacy")["agent_id"] is None
+        seed_session(db, "s-neo", "cli", model_config={"_agent_id": "neo"})
+        seed_session(db, "s-legacy", "cli")
+        assert db.sessions.get("s-neo").agent_id == "neo"
+        assert db.sessions.get("s-legacy").agent_id is None
 
 
 class TestParentSessionIdFilter:
     def _seed_family(self, db):
-        db.create_session("parent-1", "cli")
-        db.create_session(
-            "child-a", "cli", parent_session_id="parent-1",
-            model_config={"_agent_id": "neo", "_delegate_from": "parent-1"},
-        )
-        db.create_session(
-            "child-b", "cli", parent_session_id="parent-1",
-            model_config={"_agent_id": "trinity", "_delegate_from": "parent-1"},
-        )
-        db.create_session("unrelated-root", "cli")
+        seed_session(db, "parent-1", "cli")
+        seed_session(db, "child-a", "cli", parent_session_id="parent-1",
+                     model_config={"_agent_id": "neo", "_delegate_from": "parent-1"})
+        seed_session(db, "child-b", "cli", parent_session_id="parent-1",
+                     model_config={"_agent_id": "trinity", "_delegate_from": "parent-1"})
+        seed_session(db, "unrelated-root", "cli")
 
     def test_filter_returns_only_children(self, db):
         self._seed_family(db)
-        rows = db.list_sessions_rich(parent_session_id="parent-1")
+        rows = [entry.as_list_row() for entry in db.sessions.list_sessions(
+            SessionQuery(parent_session_id=SessionId("parent-1")), SessionWindow(limit=None))]
         assert {r["id"] for r in rows} == {"child-a", "child-b"}
         by_id = {r["id"]: r for r in rows}
         assert by_id["child-a"]["agent_id"] == "neo"
@@ -74,21 +75,31 @@ class TestParentSessionIdFilter:
 
     def test_filter_on_order_by_last_active_path(self, db):
         self._seed_family(db)
-        rows = db.list_sessions_rich(
-            parent_session_id="parent-1", order_by_last_active=True
-        )
+        rows = [entry.as_list_row() for entry in db.sessions.list_sessions(
+            SessionQuery(parent_session_id=SessionId("parent-1"), order=SessionOrder.LAST_ACTIVE), SessionWindow(limit=None))]
         assert {r["id"] for r in rows} == {"child-a", "child-b"}
 
     def test_no_filter_still_hides_delegate_children(self, db):
-        # The default listing contract is unchanged: delegate children stay
-        # hidden unless the caller filters by parent or opts into children.
+        # Delegate children stay hidden unless the caller filters by parent or opts into children.
         self._seed_family(db)
-        rows = db.list_sessions_rich()
+        rows = [entry.as_list_row() for entry in db.sessions.list_sessions(SessionQuery(), SessionWindow(limit=None))]
         assert {r["id"] for r in rows} == {"parent-1", "unrelated-root"}
 
     def test_filter_with_no_children(self, db):
         self._seed_family(db)
-        assert db.list_sessions_rich(parent_session_id="unrelated-root") == []
+        assert db.sessions.list_sessions(SessionQuery(parent_session_id=SessionId("unrelated-root")), SessionWindow(limit=None)) == ()
+
+
+    def test_parent_filter_does_not_backfill_unrelated_pinned_sessions(self, db):
+        seed_session(db, "parent-1", "cli")
+        seed_session(db, "child-a", "cli", parent_session_id="parent-1", pinned=True)
+        seed_session(db, "other-parent", "cli")
+        seed_session(db, "other-child", "cli", parent_session_id="other-parent", pinned=True)
+
+        entries = db.sessions.list_sessions(
+            SessionQuery(parent_session_id=SessionId("parent-1"), include_pinned=True), SessionWindow(limit=1))
+
+        assert {entry.session.session_id for entry in entries} == {"child-a"}
 
 
 class TestSessionResponse:
@@ -115,23 +126,20 @@ class TestListSessionsHandlerThreading:
         list_sessions_rich and surface only that session's children."""
         from gateway.platforms.api_server import APIServerAdapter
 
-        db.create_session("parent-1", "cli")
-        db.create_session(
+        seed_session(db, "parent-1", "cli")
+        seed_session(db,
             "child-a", "cli", parent_session_id="parent-1",
             model_config={"_agent_id": "neo", "_delegate_from": "parent-1"},
         )
-        db.create_session("unrelated-root", "cli")
+        seed_session(db, "unrelated-root", "cli")
 
-        async def _ensure_session_db_async():
+        async def _ensure_store_async():
             return db
 
         stub = SimpleNamespace(
             _check_auth=lambda request: None,
-            # 0.19 moved the handler onto the async accessor so the SQLite open
-            # happens off the event loop; the sync one is kept for callers that
-            # still use it.
-            _ensure_session_db=lambda: db,
-            _ensure_session_db_async=_ensure_session_db_async,
+            _store_beside=lambda store: store,
+            _ensure_store_async=_ensure_store_async,
             _parse_nonnegative_int=lambda value, default, maximum: default,
             _session_response=APIServerAdapter._session_response,
         )

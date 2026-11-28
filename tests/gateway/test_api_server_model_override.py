@@ -23,7 +23,9 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from gateway.config import PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_read import session_row
+from tests.fixtures.storage_seed import seed_session
 
 _MOD = "gateway.platforms.api_server"
 
@@ -45,9 +47,10 @@ SWITCHED_API_MODE = "chat_completions"
 
 
 @pytest.fixture
-def session_db(tmp_path):
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session(SESSION_ID, "api_server")
+def session_db(tmp_path, api_store):
+    db = open_persistence(profile_scope(home=tmp_path))
+    api_store(db)
+    seed_session(db, SESSION_ID, "api_server")
     try:
         yield db
     finally:
@@ -163,7 +166,7 @@ def _chat_body(model=None, message="hello"):
 
 
 def _raw_model_config(session_db, session_id=SESSION_ID):
-    row = session_db.get_session(session_id)
+    row = session_row(session_db, session_id)
     assert row is not None
     return row.get("model_config")
 
@@ -473,7 +476,7 @@ async def test_persisted_override_contains_no_api_key(adapter, session_db):
     }
     assert set(persisted) <= {"model", "provider", "base_url"}
     # The denormalized ``model`` column follows the switch too.
-    assert session_db.get_session(SESSION_ID)["model"] == SWITCHED_MODEL
+    assert session_row(session_db, SESSION_ID)["model"] == SWITCHED_MODEL
 
 
 # ---------------------------------------------------------------------------

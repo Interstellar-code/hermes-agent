@@ -26,15 +26,15 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-import hermes_state
 from gateway.config import GatewayConfig, PlatformConfig
 from gateway.platforms.api_server import (
     APIServerAdapter,
     _build_approval_record,
     _public_approval_record,
 )
-from hermes_constants import get_hermes_home
-from hermes_state import SessionDB
+from gateway.platforms.api_server_runs import _RunStream
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
 from tools import approval as approval_mod
 
 
@@ -57,9 +57,9 @@ _DEFAULT_SCOPE_REQUEST = _DefaultScopeRequest()
 
 
 @pytest.fixture
-def session_db(monkeypatch, _isolate_hermes_home):
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", get_hermes_home() / "state.db")
-    db = SessionDB()
+def session_db(_isolate_hermes_home, api_store):
+    db = open_persistence(profile_scope())
+    api_store(db)
     try:
         yield db
     finally:
@@ -122,6 +122,10 @@ def _blocking_approval_agent(approval_data, *, seen: dict):
     agent = MagicMock()
 
     def _run_conversation(**_kwargs):
+        def notify(approval_data):
+            seen["request_id"] = approval_data["request_id"]
+            notify_cb(approval_data)
+
         session_key = approval_mod.get_current_session_key()
         seen["session_key"] = session_key
         with approval_mod._lock:
@@ -130,7 +134,7 @@ def _blocking_approval_agent(approval_data, *, seen: dict):
         if notify_cb is None:
             return {"final_response": "no approval callback registered"}
         seen["decision"] = approval_mod._await_gateway_decision(
-            session_key, notify_cb, dict(approval_data), surface="gateway"
+            session_key, notify, dict(approval_data), surface="gateway"
         )
         return {"final_response": "done"}
 
@@ -182,7 +186,7 @@ _TERMINAL_APPROVAL = {
 
 @pytest.mark.asyncio
 async def test_session_stream_emits_approval_as_clarify_event(adapter, session_db):
-    session_id = session_db.create_session("approval-stream", "api_server")
+    session_id = seed_session(session_db, "approval-stream", "api_server")
     seen: dict = {}
     agent = _blocking_approval_agent(_TERMINAL_APPROVAL, seen=seen)
 
@@ -226,6 +230,8 @@ async def test_session_stream_emits_approval_as_clarify_event(adapter, session_d
     assert event["tool_name"] == "approval"
     assert event["interaction_id"] == event["approval_id"]
     assert event["interaction_id"].startswith("approval_")
+    assert event["request_id"] != event["approval_id"]
+    assert event["request_id"] == seen["request_id"]
     assert event["run_id"] == run_id
     assert event["session_id"] == session_id
     assert event["message_id"].startswith("msg_")
@@ -245,7 +251,7 @@ async def test_session_stream_emits_approval_as_clarify_event(adapter, session_d
     assert not [key for key in event if key.startswith("_")]
 
     # Registered under the key the guard resolves, and actually answered.
-    assert seen["session_key"] == session_id
+    assert seen["session_key"] == run_id
     assert seen["notify_cb"] is not None
     assert seen["decision"] == {"resolved": True, "choice": "once", "reason": None}
     assert approval["approval_id"] == event["approval_id"]
@@ -263,7 +269,7 @@ async def test_session_stream_emits_approval_as_clarify_event(adapter, session_d
 @pytest.mark.asyncio
 async def test_session_stream_without_notify_would_have_hung(adapter, session_db):
     """Guard-rail for the original bug: prove the callback is what saves us."""
-    session_id = session_db.create_session("no-callback", "api_server")
+    session_id = seed_session(session_db, "no-callback", "api_server")
     seen: dict = {}
     agent = _blocking_approval_agent(_TERMINAL_APPROVAL, seen=seen)
 
@@ -284,8 +290,8 @@ async def test_session_stream_without_notify_would_have_hung(adapter, session_db
                 await asyncio.wait_for(resp.text(), timeout=10)
 
     kwargs = spy.call_args.kwargs
-    assert kwargs["approval_notify"] is not None
-    assert kwargs["approval_session_key"] == session_id
+    assert kwargs["approval_notify_callback"] is not None
+    assert kwargs["approval_session_key"] == run_id
     assert kwargs["approval_cleanup"] is not None
 
 
@@ -357,7 +363,7 @@ def test_approval_record_redacts_command_for_display():
 @pytest.mark.asyncio
 async def test_session_stream_never_emits_a_raw_credential(adapter, session_db):
     """The sessions stream is a new egress point for issue #48456."""
-    session_id = session_db.create_session("redaction", "api_server")
+    session_id = seed_session(session_db, "redaction", "api_server")
     seen: dict = {}
     agent = _blocking_approval_agent(
         {
@@ -422,7 +428,7 @@ async def test_session_stream_disconnect_keeps_approval_resolvable(adapter, sess
     monkeypatch.setattr(
         "gateway.platforms.api_server.CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS", 0.05
     )
-    session_id = session_db.create_session("disconnect", "api_server")
+    session_id = seed_session(session_db, "disconnect", "api_server")
     seen: dict = {}
     agent = _blocking_approval_agent(_TERMINAL_APPROVAL, seen=seen)
 
@@ -446,7 +452,7 @@ async def test_session_stream_disconnect_keeps_approval_resolvable(adapter, sess
                 )
 
                 # Approval state survived the teardown …
-                assert adapter._run_approval_sessions[run_id] == session_id
+                assert adapter._run_approval_sessions[run_id] == run_id
                 assert len(adapter._run_approval_requests[run_id]) == 1
 
                 # … a reloaded client can still discover it …
@@ -468,13 +474,13 @@ async def test_session_stream_disconnect_keeps_approval_resolvable(adapter, sess
 
 @pytest.mark.asyncio
 async def test_stream_teardown_leaves_a_sibling_approval_answerable(adapter, session_db):
-    """Two streams on one session share an approval key.
+    """Two streams on one session must retain independent approval ownership.
 
     Tearing one down must not signal the other's queued approval — that would
     resolve it as an un-answerable timeout, which is the failure this whole
     change exists to remove.
     """
-    session_id = session_db.create_session("siblings", "api_server")
+    session_id = seed_session(session_db, "siblings", "api_server")
     seen: dict = {}
     blocking = _blocking_approval_agent(_TERMINAL_APPROVAL, seen=seen)
     quick = MagicMock()
@@ -497,7 +503,7 @@ async def test_stream_teardown_leaves_a_sibling_approval_answerable(adapter, ses
                 )
 
             # A second turn on the same session starts, finishes, and tears
-            # down — taking the shared notify registration with it.
+            # down without releasing the first run's approval registration.
             with patch.object(adapter, "_create_agent", return_value=quick):
                 sibling = await cli.post(
                     f"/api/sessions/{session_id}/chat/stream",
@@ -519,16 +525,19 @@ async def test_stream_teardown_leaves_a_sibling_approval_answerable(adapter, ses
 
 
 @pytest.mark.asyncio
-async def test_run_events_disconnect_keeps_stream_for_reconnect(adapter):
+async def test_run_events_disconnect_keeps_stream_for_reconnect(adapter, monkeypatch):
     """``/v1/runs`` reconnect used to 404 — the queue was popped on disconnect."""
     run_id = "run_disconnect"
+    monkeypatch.setattr(
+        "gateway.platforms.api_server.CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS", 0.02
+    )
     # Per-run ownership (#93689) landed after this file was written: an unstamped
     # run is "an unanswered authorization question, not a run anyone may control",
     # so the request 404s before reaching the handler. Production stamps this in
     # _handle_session_chat_stream; a hand-seeded run must too.
     adapter._run_owners[run_id] = adapter._run_idempotency_scope(_DEFAULT_SCOPE_REQUEST)
-    queue: "asyncio.Queue" = asyncio.Queue()
-    adapter._run_streams[run_id] = queue
+    stream = _RunStream()
+    adapter._run_streams[run_id] = stream
     adapter._run_streams_created[run_id] = time.time()
 
     app = web.Application()
@@ -538,16 +547,16 @@ async def test_run_events_disconnect_keeps_stream_for_reconnect(adapter):
         first = await cli.get(f"/v1/runs/{run_id}/events", headers=AUTH)
         assert first.status == 200
         first.close()
-        await _wait_for(lambda: run_id not in adapter._run_stream_subscribers)
+        await _wait_for(lambda: not stream.subscribers)
 
-        # Queue and TTL stamp both survive …
-        assert adapter._run_streams[run_id] is queue
+        # Fanout buffer and TTL stamp both survive …
+        assert adapter._run_streams[run_id] is stream
         assert run_id in adapter._run_streams_created
 
         # … so a reconnect resumes instead of 404ing, and drains what was
         # buffered while nobody was listening.
-        await queue.put({"event": "approval.request", "run_id": run_id})
-        await queue.put(None)
+        stream.put_nowait({"event": "approval.request", "run_id": run_id})
+        stream.put_nowait(None)
         second = await cli.get(f"/v1/runs/{run_id}/events", headers=AUTH)
         assert second.status == 200
         assert "approval.request" in await second.text()
@@ -564,12 +573,12 @@ async def test_run_events_disconnect_keeps_stream_for_reconnect(adapter):
 async def test_reconnect_to_a_finished_run_closes_instead_of_hanging(adapter, monkeypatch):
     """Keeping the queue must not create an immortal idle connection.
 
-    A client can now reconnect to a run whose end-of-stream sentinel an
-    earlier reader already consumed. With nothing left to send, the reader has
-    to close rather than sit on keepalives forever.
+    An earlier reader consumed its end-of-stream sentinel, but the fanout
+    replay buffer must retain it so a reconnect closes rather than sitting
+    on keepalives forever.
     """
     monkeypatch.setattr(
-        "gateway.platforms.api_server.RUN_EVENTS_SSE_KEEPALIVE_SECONDS", 0.02
+        "gateway.platforms.api_server.CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS", 0.02
     )
     run_id = "run_finished"
     # Per-run ownership (#93689) landed after this file was written: an unstamped
@@ -577,7 +586,12 @@ async def test_reconnect_to_a_finished_run_closes_instead_of_hanging(adapter, mo
     # so the request 404s before reaching the handler. Production stamps this in
     # _handle_session_chat_stream; a hand-seeded run must too.
     adapter._run_owners[run_id] = adapter._run_idempotency_scope(_DEFAULT_SCOPE_REQUEST)
-    adapter._run_streams[run_id] = asyncio.Queue()
+    stream = _RunStream()
+    stream.put_nowait(None)
+    earlier, replay = stream.attach()
+    assert replay == [(0, None)]
+    stream.detach(earlier)
+    adapter._run_streams[run_id] = stream
     adapter._run_streams_created[run_id] = time.time()
     adapter._run_statuses[run_id] = {"run_id": run_id, "status": "completed"}
 
@@ -595,7 +609,7 @@ async def test_reconnect_to_a_finished_run_closes_instead_of_hanging(adapter, mo
 async def test_reconnect_to_a_live_run_stays_open(adapter, monkeypatch):
     """…but a run that is still blocked on an approval must not be closed."""
     monkeypatch.setattr(
-        "gateway.platforms.api_server.RUN_EVENTS_SSE_KEEPALIVE_SECONDS", 0.02
+        "gateway.platforms.api_server.CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS", 0.02
     )
     run_id = "run_waiting"
     # Per-run ownership (#93689) landed after this file was written: an unstamped
@@ -603,8 +617,8 @@ async def test_reconnect_to_a_live_run_stays_open(adapter, monkeypatch):
     # so the request 404s before reaching the handler. Production stamps this in
     # _handle_session_chat_stream; a hand-seeded run must too.
     adapter._run_owners[run_id] = adapter._run_idempotency_scope(_DEFAULT_SCOPE_REQUEST)
-    queue: "asyncio.Queue" = asyncio.Queue()
-    adapter._run_streams[run_id] = queue
+    stream = _RunStream()
+    adapter._run_streams[run_id] = stream
     adapter._run_streams_created[run_id] = time.time()
     adapter._run_statuses[run_id] = {"run_id": run_id, "status": "waiting_for_approval"}
 
@@ -615,11 +629,58 @@ async def test_reconnect_to_a_live_run_stays_open(adapter, monkeypatch):
         resp = await cli.get(f"/v1/runs/{run_id}/events", headers=AUTH)
         # Several idle ticks pass, then a late approval still gets delivered.
         await asyncio.sleep(0.15)
-        await queue.put({"event": "approval.request", "run_id": run_id})
-        await queue.put(None)
+        stream.put_nowait({"event": "approval.request", "run_id": run_id})
+        stream.put_nowait(None)
         body = await asyncio.wait_for(resp.text(), timeout=5)
 
     assert "approval.request" in body
+
+
+@pytest.mark.asyncio
+async def test_run_events_fans_out_approval_to_each_subscriber(adapter):
+    run_id = "run_fanout"
+    adapter._run_owners[run_id] = adapter._run_idempotency_scope(_DEFAULT_SCOPE_REQUEST)
+    stream = adapter._run_streams[run_id] = _RunStream()
+    app = web.Application()
+    app.router.add_get("/v1/runs/{run_id}/events", adapter._handle_run_events)
+
+    async with TestClient(TestServer(app)) as cli:
+        first = await cli.get(f"/v1/runs/{run_id}/events", headers=AUTH)
+        second = await cli.get(f"/v1/runs/{run_id}/events", headers=AUTH)
+        assert first.status == second.status == 200
+        assert len(stream.subscribers) == 2
+        stream.put_nowait({"event": "approval.request", "run_id": run_id})
+        stream.put_nowait(None)
+        bodies = await asyncio.wait_for(asyncio.gather(first.text(), second.text()), timeout=5)
+
+    assert all("approval.request" in body for body in bodies)
+    assert not stream.subscribers
+
+
+@pytest.mark.asyncio
+async def test_exact_request_resolution_keeps_other_approval_records(adapter):
+    run_id = "run_exact"
+    first = _seed(adapter, run_id, approval_id="approval_first", expires_in=600)
+    second = _seed(adapter, run_id, approval_id="approval_second", expires_in=600)
+    first["request_id"] = "request_first"
+    second["request_id"] = "request_second"
+    adapter._run_approval_sessions[run_id] = run_id
+    adapter._run_statuses[run_id] = {"run_id": run_id, "status": "waiting_for_approval"}
+
+    async with TestClient(TestServer(_app(adapter))) as cli:
+        with patch("tools.approval.resolve_gateway_approval", return_value=1) as resolve, \
+             patch.object(adapter, "_persist_approval_receipt") as receipt:
+            response = await cli.post(
+                f"/v1/runs/{run_id}/approval",
+                json={"choice": "once", "request_id": "request_second"}, headers=AUTH,
+            )
+            assert response.status == 200
+            payload = await response.json()
+
+    resolve.assert_called_once_with(run_id, "once", resolve_all=False, request_id="request_second")
+    assert payload["approval_id"] == "approval_second"
+    assert adapter._run_approval_requests[run_id] == [first]
+    receipt.assert_called_once_with(second["session_id"], second, "once", 1)
 
 
 # ---------------------------------------------------------------------------
@@ -827,7 +888,7 @@ async def test_expired_head_does_not_mislabel_a_resolution(adapter):
 def test_pending_route_is_registered_with_a_profile_mirror(adapter):
     paths = {path for _method, path, _handler in adapter._http_route_table()}
     assert "/v1/approvals/pending" in paths
-    assert f"/p/{{profile}}/v1/approvals/pending" in {
+    assert "/p/{profile}/v1/approvals/pending" in {
         f"/p/{{profile}}{path}" for path in paths
     }
 

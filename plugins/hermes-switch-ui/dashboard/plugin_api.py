@@ -12,6 +12,7 @@ import logging
 import sqlite3
 import sys
 from pathlib import Path
+from contextlib import closing
 
 _PLUGIN_DIR = Path(__file__).resolve().parent.parent   # plugins/hermes-switch-ui/
 if str(_PLUGIN_DIR) not in sys.path:
@@ -139,93 +140,71 @@ _CHAIN_DEPTH_CAP = 50  # parent_session_id walks; also the cycle guard
 
 
 def _project_rollup(state_db: Path, projects_db: Path) -> dict:
-    """Effective folders + listable counts for one profile, read-only; any failure -> zeros.
+    """Count dashboard-visible compression tips and inherit their nearest project binding."""
+    from persistence.conversation.sessions import SessionQuery, SessionWindow
+    from persistence.core.errors import PersistenceError
+    from persistence_assembly import open_persistence_reader
 
-    Rows are what the dashboard list shows: each listable root (``_session_filter_where``,
-    exclude_children, archived=exclude -> matches ``profile_totals``) projected to its compression
-    tip via the canonical ``_CHAIN_STEP_SQL`` choice. For each tip, walk ``parent_session_id`` up
-    (existing parents only, never across a /new reset, depth-capped so cycles end) to the nearest
-    explicitly bound session:
-    - ``owner``: {tip: bound ancestor} whenever the folder comes from an ancestor;
-    - ``inherited``: {tip: project} only when the walk crossed a non-compression edge (a
-      compression continuation is the same conversation, so it counts as filed).
-    """
     empty = {"inherited": {}, "owner": {}, "effective": {}, "counts": {}, "listable_total": 0}
     if not state_db.is_file():
         return empty
     try:
-        from hermes_state_common import _RESET_CHILD_SQL, _sql_json_extract
-        from hermes_state_compression import _CHAIN_STEP_SQL
-        from hermes_state_sessions import _session_filter_where, _where_sql
-    except ImportError:
-        return empty
-    where, params = _session_filter_where(exclude_children=True)
-    if _CHAIN_STEP_SQL.count("parent.id = ?") == 1:
-        step = _CHAIN_STEP_SQL.replace("parent.id = ?", "parent.id = down.cur")
-        down_step = f"JOIN sessions nxt ON nxt.id = ({step}) WHERE down.depth < ?"
-    else:
-        # Upstream reshaped the step SQL: each root is its own tip (non-compressed counts stay
-        # exact) rather than failing the whole rollup to zeros.
-        log.error("project-map: _CHAIN_STEP_SQL shape changed; compression tips not followed")
-        down_step = "JOIN sessions nxt ON nxt.id = down.cur WHERE 0 AND down.depth < ?"
-    tips_sql = f"""down(root, cur, depth) AS (
-            SELECT s.id, s.id, 0 FROM sessions s{_where_sql(where, ' ')}
-            UNION ALL
-            SELECT down.root, nxt.id, down.depth + 1 FROM down
-            {down_step}
-        ), tips(tip) AS (
-            SELECT cur FROM (SELECT cur, ROW_NUMBER() OVER (PARTITION BY root ORDER BY depth DESC) AS rn
-                             FROM down) WHERE rn = 1
-        )"""
-    jx = _sql_json_extract
-    conn = None
-    try:
-        conn = sqlite3.connect(f"{state_db.resolve().as_uri()}?mode=ro", uri=True)
-        if not projects_db.is_file():
-            total = conn.execute(f"WITH RECURSIVE {tips_sql} SELECT COUNT(*) FROM tips",
-                                 [*params, _CHAIN_DEPTH_CAP]).fetchone()[0]
-            return {**empty, "listable_total": total}
-        conn.execute("ATTACH DATABASE ? AS pj", (f"{projects_db.resolve().as_uri()}?mode=ro",))
-        rows = conn.execute(
-            f"""WITH RECURSIVE {tips_sql},
-            up(tip, cur, depth, pid, crossed) AS (
-                SELECT t.tip, t.tip, 0, b.project_id, 0 FROM tips t
-                LEFT JOIN pj.project_sessions b ON b.session_id = t.tip
-                    AND b.project_id IN (SELECT id FROM pj.projects)
-                UNION ALL
-                SELECT up.tip, p.id, up.depth + 1, b.project_id,
-                       up.crossed OR NOT (p.end_reason = 'compression'
-                           AND {jx('c.model_config', '$._branched_from')} IS NULL
-                           AND {jx('c.model_config', '$._delegate_from')} IS NULL
-                           AND COALESCE(c.source, '') != 'tool')
-                FROM up
-                JOIN sessions c ON c.id = up.cur
-                JOIN sessions p ON p.id = c.parent_session_id
-                LEFT JOIN pj.project_sessions b ON b.session_id = p.id
-                    AND b.project_id IN (SELECT id FROM pj.projects)
-                WHERE up.pid IS NULL AND up.depth < ? AND NOT ({_RESET_CHILD_SQL.format(a='c')})
-            )
-            SELECT t.tip, up.cur, up.pid, up.depth, up.crossed FROM tips t
-            LEFT JOIN up ON up.tip = t.tip AND up.pid IS NOT NULL""",
-            [*params, _CHAIN_DEPTH_CAP, _CHAIN_DEPTH_CAP],
-        ).fetchall()
-    except sqlite3.Error as exc:
+        bindings = {}
+        if projects_db.is_file():
+            with closing(sqlite3.connect(f"{projects_db.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+                bindings = dict(conn.execute(
+                    "SELECT b.session_id, b.project_id FROM project_sessions b "
+                    "JOIN projects p ON p.id = b.project_id"))
+        with open_persistence_reader(state_db, check_drift=True) as store:
+            entries = store.sessions.list_sessions(SessionQuery(), SessionWindow(limit=None), compact_rows=True)
+            out = {**empty, "listable_total": len(entries)}
+            # Listing projections mix the tip's display fields with the root's lineage fields.
+            # Only unprojected entries are physical records suitable for ancestry traversal.
+            cache = {entry.session.session_id: entry.session for entry in entries
+                     if entry.lineage_root_id is None}
+
+            def session(sid):
+                if sid not in cache:
+                    cache[sid] = store.sessions.get(sid)
+                return cache[sid]
+
+            for entry in entries:
+                tip = entry.session.session_id
+                current = session(tip)
+                if current is None:
+                    continue
+                crossed = False
+                seen = set()
+                for depth in range(_CHAIN_DEPTH_CAP + 1):
+                    if current.session_id in seen:
+                        break
+                    seen.add(current.session_id)
+                    pid = bindings.get(current.session_id)
+                    if pid:
+                        out["effective"][tip] = pid
+                        out["counts"][pid] = out["counts"].get(pid, 0) + 1
+                        if depth:
+                            out["owner"][tip] = current.session_id
+                            if crossed:
+                                out["inherited"][tip] = pid
+                        break
+                    if (depth == _CHAIN_DEPTH_CAP or not current.parent_session_id
+                            or current.model_config.get("_reset_from") is not None):
+                        break
+                    parent = session(current.parent_session_id)
+                    if parent is None:
+                        break
+                    # Legacy resets lacked a marker but retained the exact routing key.
+                    if (parent.end_reason in {"session_reset", "session_switch", "idle", "daily", "suspended",
+                                              "resume_pending_expired"}
+                            and current.session_key and current.session_key == parent.session_key):
+                        break
+                    crossed |= not store.lineage.is_compression_child(current)
+                    current = parent
+            return out
+    except (sqlite3.Error, OSError, PersistenceError) as exc:
         log.warning("project-map rollup failed: %s", exc)
         return empty
-    finally:
-        if conn is not None:
-            conn.close()
-    out = {**empty, "listable_total": len(rows)}
-    for tip, owner, pid, depth, crossed in rows:
-        if not pid:
-            continue
-        out["effective"][tip] = pid
-        out["counts"][pid] = out["counts"].get(pid, 0) + 1
-        if depth:
-            out["owner"][tip] = owner
-            if crossed:
-                out["inherited"][tip] = pid
-    return out
 
 
 @router.get("/project-map", dependencies=[Depends(_require_auth)])
@@ -233,6 +212,8 @@ def project_map(request: Request, profile: str | None = None):
     """Return all projects + session->project bindings for one profile in one call.
 
     Read-only: a missing projects.db yields an empty map (never created on read).
+    Named profiles must have a live profile identity; stray projects.db files and
+    tombstoned profiles return 404 rather than falling back to the current profile.
     Response: { version, projects: [{id,slug,name,icon,color,archived,board_slug}],
                 sessions: {session_id: project_id} (explicit + inherited from the parent chain),
                 inherited: {session_id: true}, binding_owner: {session_id: bound ancestor id},

@@ -8,8 +8,8 @@ Covers:
 """
 
 from __future__ import annotations
+import json
 
-import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -46,6 +46,14 @@ def template_home(tmp_path, monkeypatch):
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
     return home
+
+
+def _dispatch(name, args):
+    from tools import kanban_tools
+
+    raw = kanban_tools.registry.dispatch(name, args)
+    assert isinstance(raw, str)
+    return json.loads(raw)
 
 
 # ---------------------------------------------------------------------------
@@ -125,29 +133,26 @@ class TestRequireTemplateTool:
 
 class TestHandleTemplateList:
     def test_empty_list_returns_templates_key(self, template_home, monkeypatch):
-        from tools.kanban_tools import _handle_template_list
         monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
-        result = _handle_template_list({})
+        result = _dispatch("kanban_template_list", {})
         assert "templates" in result
         assert result["templates"] == []
         assert result["count"] == 0
 
     def test_lists_saved_template(self, template_home, monkeypatch):
-        from tools.kanban_tools import _handle_template_list
         monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
         kt.save_template("tools-tmpl", _MINIMAL_YAML)
-        result = _handle_template_list({})
+        result = _dispatch("kanban_template_list", {})
         assert result["count"] == 1
         entry = result["templates"][0]
         assert entry["slug"] == "tools-tmpl"
         assert entry["task_count"] == 2
 
     def test_worker_context_returns_refusal(self, template_home, monkeypatch):
-        from tools.kanban_tools import _handle_template_list
         monkeypatch.setenv("HERMES_KANBAN_TASK", "task-xyz")
-        result = _handle_template_list({})
-        # Should return error dict, not a templates dict
-        assert "templates" not in result or "error" in result or "content" in result
+        result = _dispatch("kanban_template_list", {})
+        assert "error" in result
+        assert "templates" not in result
 
 
 # ---------------------------------------------------------------------------
@@ -156,38 +161,34 @@ class TestHandleTemplateList:
 
 class TestHandleTemplateInstantiate:
     def test_happy_path(self, template_home, monkeypatch):
-        from tools.kanban_tools import _handle_template_instantiate
         monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
         kt.save_template("tools-tmpl", _MINIMAL_YAML)
-        result = _handle_template_instantiate({"slug": "tools-tmpl"})
+        result = _dispatch("kanban_template_instantiate", {"slug": "tools-tmpl"})
         assert result.get("ok") is True or "board_slug" in result
 
     def test_missing_slug_returns_error(self, template_home, monkeypatch):
-        from tools.kanban_tools import _handle_template_instantiate
         monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
-        result = _handle_template_instantiate({})
+        result = _dispatch("kanban_template_instantiate", {})
         # Should return error (not raise)
         result_str = str(result)
         assert "error" in result_str.lower() or "slug" in result_str.lower() or "content" in result
 
     def test_nonexistent_slug_returns_error(self, template_home, monkeypatch):
-        from tools.kanban_tools import _handle_template_instantiate
         monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
-        result = _handle_template_instantiate({"slug": "ghost"})
+        result = _dispatch("kanban_template_instantiate", {"slug": "ghost"})
         result_str = str(result)
         assert "error" in result_str.lower() or "not found" in result_str.lower() or "content" in result
 
     def test_worker_context_returns_refusal(self, template_home, monkeypatch):
-        from tools.kanban_tools import _handle_template_instantiate
         monkeypatch.setenv("HERMES_KANBAN_TASK", "task-xyz")
-        result = _handle_template_instantiate({"slug": "tools-tmpl"})
-        assert "templates" not in result or "error" in result or "content" in result
+        result = _dispatch("kanban_template_instantiate", {"slug": "tools-tmpl"})
+        assert "error" in result
+        assert "templates" not in result
 
     def test_instantiate_with_board_slug(self, template_home, monkeypatch):
-        from tools.kanban_tools import _handle_template_instantiate
         monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
         kt.save_template("tools-tmpl", _MINIMAL_YAML)
-        result = _handle_template_instantiate({
+        result = _dispatch("kanban_template_instantiate", {
             "slug": "tools-tmpl",
             "board_slug": "explicit-board",
         })

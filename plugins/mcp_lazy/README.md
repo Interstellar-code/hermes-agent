@@ -83,25 +83,14 @@ This plugin replaces MCP tool schemas with lightweight stubs (~80 tokens each, n
 
 The plugin hooks the tool-list pipeline at two stages:
 
-1. **`transform_tools`** — pre-request stubbing. Rewrites `agent.tools` before it enters the API call (chokepoint below).
+1. **`transform_tools`** — pre-request stubbing. Replaces the request-local tool list before cache decoration and API request assembly, without rewriting `agent.tools` (chokepoint below).
 2. **`pre_tool_call`** — mid-dispatch auto-promote. Fires when the model calls an MCP tool. If the tool is still a stub, it promotes the single tool and **blocks** dispatch with a "schema promoted; retry next turn" message instead of letting the stub call hit the MCP server and fail schema validation.
 
 A third hook, **`on_session_reset`**, drops per-session pool state on `/new` / `/reset`.
 
 ### Single hook chokepoint
 
-`agent/chat_completion_helpers.py:build_api_kwargs()` is the only place `agent.tools` flows into an API request (covers Anthropic / Bedrock / Codex / chat_completions transports). The plugin registers a `transform_tools` hook that fires here on every request:
-
-```python
-# in agent/chat_completion_helpers.py, ~line 235
-tools_for_api = agent.tools
-hook_results = invoke_hook("transform_tools",
-    tools=tools_for_api, agent=agent, api_messages=api_messages)
-for result in hook_results or []:
-    if isinstance(result, list) and result:
-        tools_for_api = result  # first non-empty list wins
-        break
-```
+`agent/turn_api_request.py:build_request_payload()` invokes `transform_tools` on the request-local tool list before `_redecorate_prompt_cache_for_provider` plans cache markers. `build_api_request()` calls this helper for turn requests; off-turn side requests share it. The transformed, cache-decorated list is passed to API kwargs assembly, while `agent.tools` remains the canonical full list.
 
 First non-empty list returned by any plugin wins. Failures are exception-isolated — a plugin bug cannot break the API call.
 

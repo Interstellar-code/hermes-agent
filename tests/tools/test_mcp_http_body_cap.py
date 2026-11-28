@@ -41,6 +41,27 @@ async def test_oversized_body_rejected_via_content_length():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("declare_length", [True, False])
+async def test_cap_error_masks_url_query_credentials(declare_length):
+    """The ReadError text reaches the model and ``hermes mcp test`` (#133713)."""
+    secret = "s1g" + "Value" + "0123456789"
+
+    class _Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"y" * (LIMIT + 1)
+
+    async def handler(request):
+        if declare_length:
+            return httpx.Response(200, content=b"x" * (LIMIT + 1))
+        return httpx.Response(200, stream=_Stream())
+    async with _client_for(handler) as client:
+        with pytest.raises(httpx.ReadError) as exc:
+            await client.get(f"http://mcp.test/rpc?sig={secret}&v=1")
+    assert secret not in str(exc.value)
+    assert "/rpc?sig=***&v=1" in str(exc.value)
+
+
+@pytest.mark.asyncio
 async def test_oversized_streamed_body_rejected_without_content_length():
     # A streaming body with no Content-Length must still trip the cap.
     async def gen():
@@ -126,6 +147,61 @@ async def test_sse_event_split_across_chunks_counts_prefix():
             headers={"content-type": "text/event-stream"},
         )
     async with _client_for(handler) as client:
+        with pytest.raises(httpx.ReadError, match=r"SSE event exceeds"):
+            async with client.stream("GET", "http://mcp.test/sse") as resp:
+                async for _ in resp.aiter_bytes():
+                    pass
+
+
+def _sse_client(chunks, limit=64):
+    class _Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for c in chunks:
+                yield c
+
+    async def handler(request):
+        return httpx.Response(
+            200, stream=_Stream(),
+            headers={"content-type": "text/event-stream"},
+        )
+    return _client_for(handler, limit=limit)
+
+
+_EVENT1 = b"data: " + b"a" * 40
+_EVENT2 = b"data: " + b"b" * 40
+# SSE allows CR, LF or CRLF line terminators (mixed too), so a blank line -- the event boundary --
+# is any terminator pair. Every shape, cut at every seam between two chunks.
+_SPLIT_BOUNDARY_CASES = [
+    pytest.param([_EVENT1 + sep[:cut], sep[cut:] + _EVENT2 + sep], id=f"{sep!r}@{cut}")
+    for sep in (b"\n\n", b"\r\r", b"\n\r", b"\r\n\r\n", b"\r\n\n", b"\r\n\r", b"\n\r\n", b"\r\r\n")
+    for cut in range(1, len(sep))
+] + [
+    # A CRLF CRLF boundary dribbled across three chunks.
+    pytest.param([_EVENT1 + b"\r", b"\n\r", b"\n" + _EVENT2 + b"\r\n\r\n"], id="three-way"),
+    # Two completed events in ONE chunk are two budgets, not one lumped charge.
+    pytest.param([_EVENT1 + b"\n\n" + _EVENT2 + b"\n\n"], id="two-events-one-chunk"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunks", _SPLIT_BOUNDARY_CASES)
+async def test_sse_boundary_split_across_chunks_still_resets(chunks):
+    # Each event is under the cap while the two together exceed it: the per-event counter must
+    # reset at every completed boundary regardless of where the network chunked the bytes.
+    # Otherwise the finished event's bytes are charged to the next one and the cap trips early.
+    async with _sse_client(chunks) as client:
+        async with client.stream("GET", "http://mcp.test/sse") as resp:
+            async for _ in resp.aiter_bytes():
+                pass
+
+
+@pytest.mark.asyncio
+async def test_sse_crlf_split_across_chunks_inside_event_is_not_a_boundary():
+    # A lone CRLF ends a line, not the event, even with the \r and \n straddling the chunk seam:
+    # the carry must not turn a mid-event line ending into a boundary, or a multi-line event over
+    # the cap would evade it.
+    chunks = [_EVENT1 + b"\r", b"\n" + _EVENT2 + b"\r\n\r\n"]
+    async with _sse_client(chunks) as client:
         with pytest.raises(httpx.ReadError, match=r"SSE event exceeds"):
             async with client.stream("GET", "http://mcp.test/sse") as resp:
                 async for _ in resp.aiter_bytes():

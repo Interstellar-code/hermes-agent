@@ -139,6 +139,20 @@ class TestCreateJob:
                 assert call_kwargs["origin"]["forwarded_for"] == "203.0.113.11"
                 assert call_kwargs["origin"]["user_agent"] == "cron-client"
 
+    @pytest.mark.asyncio
+    async def test_a_job_created_through_the_dashboard_peer_route_names_its_creator(self, adapter):
+        """The dashboard's /api/peer route signs a peer pass holder's calls with the Portal user it
+        verified, so a job they create stays attributable after their pass expires."""
+        app = _create_app(adapter)
+        mock_create = MagicMock(return_value=SAMPLE_JOB)
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(f"{_MOD}._cron_create", mock_create):
+                resp = await cli.post("/api/jobs", json={
+                    "name": "nightly", "schedule": "0 3 * * *", "prompt": "summarise the day"},
+                    headers={"X-Hermes-Peer-Principal": "usr_abc"})
+                assert resp.status == 200
+                assert mock_create.call_args[1]["origin"]["peer_principal"] == "usr_abc"
+
 
     @pytest.mark.asyncio
     async def test_create_job_reports_saved_but_unregistered(self, adapter):
@@ -167,6 +181,26 @@ class TestCreateJob:
                 assert data["scheduler_registered"] is False
                 assert data["retry_create"] is False
                 assert "private callback URL and token" not in data["error"]
+
+    @pytest.mark.asyncio
+    async def test_create_and_update_carry_the_pinned_timezone(self, adapter):
+        """POST and PATCH /api/jobs accept ``timezone`` like every other create/edit door; the
+        handler used to drop it on create and filter it out on PATCH, so the pin was lost."""
+        app = _create_app(adapter)
+        mock_create = MagicMock(return_value=SAMPLE_JOB)
+        mock_update = MagicMock(return_value=SAMPLE_JOB)
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(
+                f"{_MOD}._cron_create", mock_create
+            ), patch(f"{_MOD}._cron_update", mock_update):
+                resp = await cli.post("/api/jobs", json={
+                    "name": "pre-market", "schedule": "0 9 * * 1-5", "prompt": "p",
+                    "timezone": "America/New_York"})
+                assert resp.status == 200
+                assert mock_create.call_args[1]["timezone"] == "America/New_York"
+                resp = await cli.patch(f"/api/jobs/{VALID_JOB_ID}", json={"timezone": "Asia/Hong_Kong"})
+                assert resp.status == 200
+                assert mock_update.call_args[0][1] == {"timezone": "Asia/Hong_Kong"}
 
 
     @pytest.mark.asyncio
@@ -240,6 +274,33 @@ class TestUpdateJob:
                 assert "name" in sanitized
                 assert "evil_field" not in sanitized
                 assert "__proto__" not in sanitized
+
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("patch_body", [
+        {"timezone": "Not/AZone"}, {"schedule": "bogus schedule"}, {"repeat": "often"}, {"name": 7},
+    ], ids=["timezone", "schedule", "repeat", "non-string-name"])
+    async def test_an_invalid_value_is_a_400_like_post_and_leaves_the_job(
+            self, adapter, tmp_path, monkeypatch, patch_body):
+        """PATCH rejects a bad value as POST does (400 ``{"error": ...}``), against the real store."""
+        from cron import jobs
+        monkeypatch.setattr("cron.jobs.CRON_DIR", tmp_path / "cron")
+        monkeypatch.setattr("cron.jobs.JOBS_FILE", tmp_path / "cron" / "jobs.json")
+        monkeypatch.setattr("cron.jobs.OUTPUT_DIR", tmp_path / "cron" / "output")
+        job = jobs.create_job(prompt="p", schedule="0 9 * * *", name="pre-market")
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(f"{_MOD}._cron_update", jobs.update_job), \
+                    patch(f"{_MOD}._cron_create", jobs.create_job):
+                resp = await cli.patch(f"/api/jobs/{job['id']}", json=patch_body)
+                assert resp.status == 400
+                assert set(await resp.json()) == {"error"}
+                if "timezone" in patch_body:
+                    created = await cli.post("/api/jobs", json={
+                        "name": "n", "schedule": "0 9 * * *", "prompt": "p", **patch_body})
+                    assert created.status == 400 and set(await created.json()) == {"error"}
+        assert jobs.get_job(job["id"])["schedule"] == job["schedule"]
+        assert jobs.get_job(job["id"]).get("timezone") == job.get("timezone")
 
 
 # ---------------------------------------------------------------------------
@@ -570,17 +631,14 @@ class TestEnrichJobStatus:
                 "VALUES (?, ?, ?, ?, ?)",
                 (session_id, "cron", 1000.0, ended_at, end_reason),
             )
-        db._execute_write(_insert)
+        from tests.fixtures.storage_holder import raw_holder
+        raw_holder(db)._execute_write(_insert)
 
     @pytest.fixture
     def db(self, tmp_path):
-        from hermes_state import SessionDB
-        d = SessionDB(db_path=tmp_path / "state.db")
-        yield d
-        try:
-            d.close()
-        except Exception:
-            pass
+        from persistence_assembly import open_persistence, profile_scope
+        with open_persistence(profile_scope(home=tmp_path)) as store:
+            yield store
 
     def test_running_when_execution_session_is_open(self, adapter, db):
         self._seed(db, "cron_deadbeef1234_1700000000")
@@ -613,7 +671,8 @@ class TestEnrichJobStatus:
                 "VALUES (?,?,?,?,?)",
                 ("cron_deadbeef1234_new", "cron", 5000.0, 6000.0, "completed"),
             )
-        db._execute_write(_insert)
+        from tests.fixtures.storage_holder import raw_holder
+        raw_holder(db)._execute_write(_insert)
         out = adapter._enrich_job_status(self.JOB, db)
         assert out["last_execution"]["session_id"] == "cron_deadbeef1234_new"
         assert out["status"] == "idle"
@@ -631,7 +690,7 @@ class TestEnrichJobStatus:
 
     def test_query_failure_is_logged_loudly_and_degrades(self, adapter, caplog):
         """A broken session_db must warn, not vanish at DEBUG."""
-        broken = SimpleNamespace()   # no _execute_write at all -> AttributeError
+        broken = SimpleNamespace()   # no sessions repository -> AttributeError
         with caplog.at_level(logging.WARNING):
             out = adapter._enrich_job_status(self.JOB, broken)
         assert out["status"] == "idle"

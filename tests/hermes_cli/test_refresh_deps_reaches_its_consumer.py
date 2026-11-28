@@ -1,62 +1,93 @@
-"""`hermes update --refresh-deps` must actually refresh, not just parse.
-
-Three pieces have to line up, and each landed in a different unit:
-  * the flag exists            (hermes_cli/subcommands/update.py)
-  * the dashboard spawns it    (hermes_cli/web_routers/actions.py, strict update)
-  * something READS it         (hermes_cli/update_cmd.py -> _run_post_source_refresh)
-
-The third was missing, so the chain was silently dead: the strict-update button
-reported success while the new source ran against the OLD dependencies and the
-OLD built frontend. Nothing failed -- that is exactly why it needs a test.
-"""
-
-from __future__ import annotations
+"""Behavior of dependency refresh after an already-applied strict update."""
 
 import argparse
-import inspect
+
+from types import SimpleNamespace
 
 import pytest
 
 
-def test_flag_is_defined_with_the_dest_the_consumer_reads():
-    """argparse turns --refresh-deps into refresh_deps; a rename breaks the chain."""
+@pytest.mark.parametrize(("recorded", "expected"), [(False, ["all"]), (True, None)])
+def test_refresh_selects_initial_or_recorded_extras(tmp_path, monkeypatch, recorded, expected):
+    from hermes_cli import config, source_completion, update_cmd_deps
+    from pm import client, extras
+
+    calls = []
+    monkeypatch.setattr(config, "get_project_root", lambda: tmp_path)
+    monkeypatch.setattr(extras, "venv_selection_recorded", lambda root: recorded)
+    monkeypatch.setattr(client, "sync_venv", lambda **kwargs: calls.append(("sync", kwargs)))
+    monkeypatch.setattr(source_completion, "main", lambda args: calls.append(("complete", args)) or 0)
+    monkeypatch.setattr(update_cmd_deps.subprocess, "run", lambda *args, **kwargs: calls.append(("restart", args, kwargs)) or SimpleNamespace(returncode=0))
+
+    assert update_cmd_deps._run_post_source_refresh(restart_after=True) == 0
+    assert calls[0] == ("sync", {"extras": expected, "explicit": True, "project_root": tmp_path})
+    assert calls[1] == ("complete", ["--source", str(tmp_path), "--finish-update"])
+    assert calls[2][0] == "restart"
+    assert calls[2][1][0][-3:] == ["gateway", "restart", "--all"]
+    assert calls[2][2] == {"cwd": tmp_path, "check": False}
+
+
+@pytest.mark.parametrize("failure", ["sync", "completion"])
+def test_refresh_failure_never_restarts(tmp_path, monkeypatch, failure):
+    from hermes_cli import config, source_completion, update_cmd_deps
+    from pm import client, extras
+
+    calls = []
+    monkeypatch.setattr(config, "get_project_root", lambda: tmp_path)
+    monkeypatch.setattr(extras, "venv_selection_recorded", lambda root: False)
+
+    def sync(**kwargs):
+        calls.append("sync")
+        if failure == "sync":
+            raise RuntimeError("dependency sync failed")
+
+    def complete(args):
+        calls.append("complete")
+        return 7
+
+    monkeypatch.setattr(client, "sync_venv", sync)
+    monkeypatch.setattr(source_completion, "main", complete)
+    monkeypatch.setattr(update_cmd_deps.subprocess, "run", lambda *args, **kwargs: calls.append("restart"))
+
+    assert update_cmd_deps._run_post_source_refresh(restart_after=True) == (1 if failure == "sync" else 7)
+    assert calls == (["sync"] if failure == "sync" else ["sync", "complete"])
+
+
+def test_parsed_source_refresh_reaches_consumer_before_git_guards(tmp_path, monkeypatch):
+    from hermes_cli import config, main, source_completion, update_cmd, update_cmd_deps
+    from hermes_cli import update_contract, update_owning_install
     from hermes_cli.subcommands.update import build_update_parser
+    from pm import client, extras
+
+    calls = []
+    monkeypatch.setattr(main, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(config, "get_project_root", lambda: tmp_path)
+    # Model the source checkout used by the dashboard's successful strict update.
+    monkeypatch.setattr(update_owning_install, "retarget_to_owning_install", lambda root: None)
+    monkeypatch.setattr(config, "is_managed", lambda: False)
+    monkeypatch.setattr(update_contract, "evaluate_update_admission", lambda root: None)
+    monkeypatch.setattr(main, "_install_hangup_protection", lambda **kwargs: None)
+    monkeypatch.setattr(main, "_finalize_update_output", lambda state: None)
+    monkeypatch.setattr(extras, "venv_selection_recorded", lambda root: False)
+    monkeypatch.setattr(client, "sync_venv", lambda **kwargs: calls.append(("sync", kwargs)))
+    monkeypatch.setattr(source_completion, "main", lambda args: calls.append(("complete", args)) or 0)
+    monkeypatch.setattr(update_cmd_deps.subprocess, "run", lambda *args, **kwargs: calls.append(("restart", args, kwargs)) or SimpleNamespace(returncode=0))
+
+    def git_guard(root):
+        pytest.fail("post-source refresh must not enter the checkout update guards")
+
+    monkeypatch.setattr(update_cmd, "git_operation_in_progress", git_guard)
     parser = argparse.ArgumentParser()
-    build_update_parser(parser.add_subparsers(dest="command"), cmd_update=lambda _a: None)
+    build_update_parser(parser.add_subparsers(dest="command"), cmd_update=main.cmd_update)
     args = parser.parse_args(["update", "--refresh-deps", "--restart-after-refresh"])
-    assert args.refresh_deps is True
-    assert args.restart_after_refresh is True
 
+    with pytest.raises(SystemExit) as exc:
+        args.func(args)
 
-def test_update_impl_consumes_the_flag():
-    from hermes_cli import update_cmd
-    src = inspect.getsource(update_cmd._cmd_update_impl)
-    assert 'getattr(args, "refresh_deps"' in src, "--refresh-deps parses but nothing reads it"
-    assert "_run_post_source_refresh" in src
-
-
-def test_consumer_exists_and_takes_restart_after():
-    from hermes_cli.update_cmd_deps import _run_post_source_refresh
-    params = inspect.signature(_run_post_source_refresh).parameters
-    assert "restart_after" in params
-
-
-def test_consumer_runs_before_the_managed_install_guards():
-    """The strict endpoint already proved this is a git checkout and applied the
-    fast-forward; a managed-install guard running first would refuse the very case
-    this flag exists for."""
-    from hermes_cli import update_cmd
-    src = inspect.getsource(update_cmd._cmd_update_impl)
-    assert src.index('getattr(args, "refresh_deps"') < src.index("_resolve_update_options")
-
-
-def test_dashboard_spawns_the_flag_it_expects_to_work():
-    """The strict-update action is the only production caller; pin the pairing."""
-    import pathlib
-    actions = pathlib.Path(update_src()).read_text(encoding="utf-8")
-    assert '"--refresh-deps"' in actions and '"--restart-after-refresh"' in actions
-
-
-def update_src() -> str:
-    import hermes_cli.web_routers.actions as mod
-    return mod.__file__
+    assert exc.value.code == 0
+    assert len(calls) == 3
+    assert calls[0] == ("sync", {"extras": ["all"], "explicit": True, "project_root": tmp_path})
+    assert calls[1] == ("complete", ["--source", str(tmp_path), "--finish-update"])
+    assert calls[2][0] == "restart"
+    assert calls[2][1][0][-3:] == ["gateway", "restart", "--all"]
+    assert calls[2][2] == {"cwd": tmp_path, "check": False}

@@ -4,24 +4,24 @@ from unittest.mock import MagicMock, patch
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-import hermes_state
 from gateway.config import PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter
-from hermes_constants import get_hermes_home
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_read import transcript_rows
+from tests.fixtures.storage_seed import seed_session
 from tests.gateway.test_api_server_runs import _claim_run, _create_runs_app
 
 
 @pytest.fixture
-def adapter(monkeypatch, _isolate_hermes_home):
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", get_hermes_home() / "state.db")
+def adapter(_isolate_hermes_home):
     ad = APIServerAdapter(PlatformConfig())
     return ad
 
 
 @pytest.fixture
-def session_db():
-    db = SessionDB()
+def session_db(_isolate_hermes_home, api_store):
+    db = open_persistence(profile_scope())
+    api_store(db)
     try:
         yield db
     finally:
@@ -32,7 +32,7 @@ def session_db():
 async def test_run_approval_persists_receipt_and_emits_rich_payload(adapter, session_db):
     app = _create_runs_app(adapter)
     run_id = "run_receipt"
-    session_id = session_db.create_session("approval-session", "api_server")
+    session_id = seed_session(session_db, "approval-session", "api_server")
     adapter._run_statuses[run_id] = {"run_id": run_id, "status": "waiting_for_approval", "session_id": session_id}
     _claim_run(adapter, run_id)
     adapter._run_approval_sessions[run_id] = "session-123"
@@ -76,7 +76,7 @@ async def test_run_approval_persists_receipt_and_emits_rich_payload(adapter, ses
     assert event["action"] == "rm -rf /tmp/demo"
     assert event["context"] == "Delete temp dir"
 
-    messages = session_db.get_messages(session_id)
+    messages = transcript_rows(session_db, session_id)
     receipt = json.loads(messages[-1]["content"])
     assert receipt == {
         "type": "interaction_receipt",

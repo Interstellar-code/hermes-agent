@@ -43,7 +43,8 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from gateway.config import PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
 
 SESSION_ID = "switchui-contract-session"
 AUTH = {}
@@ -90,8 +91,9 @@ EVENT_CONTRACT = {
 
 
 @pytest.fixture
-def session_db(tmp_path):
-    db = SessionDB(tmp_path / "state.db")
+def session_db(tmp_path, api_store):
+    db = open_persistence(profile_scope(home=tmp_path))
+    api_store(db)
     try:
         yield db
     finally:
@@ -183,7 +185,7 @@ async def _post(cli, session_id, path, body):
 
 @pytest.mark.asyncio
 async def test_stream_emits_full_event_contract(adapter, session_db):
-    session_id = session_db.create_session("contract-full", "api_server")
+    session_id = seed_session(session_db, "contract-full", "api_server")
 
     class _FakeCompressor:
         last_prompt_tokens = 4000
@@ -236,7 +238,7 @@ async def test_stream_emits_full_event_contract(adapter, session_db):
 
 @pytest.mark.asyncio
 async def test_goal_continuation_emits_status_and_continuation_events(adapter, session_db):
-    session_id = session_db.create_session("contract-goal", "api_server")
+    session_id = seed_session(session_db, "contract-goal", "api_server")
     stub = _goal_manager_stub([
         {"status": "active", "should_continue": True, "continuation_prompt": "keep going",
          "verdict": "continue", "reason": "not done", "message": "still working"},
@@ -276,7 +278,7 @@ async def test_goal_continuation_emits_status_and_continuation_events(adapter, s
 
 @pytest.mark.asyncio
 async def test_bad_reasoning_effort_is_400_before_any_sse(adapter, session_db):
-    session_id = session_db.create_session("contract-effort", "api_server")
+    session_id = seed_session(session_db, "contract-effort", "api_server")
     app = _create_session_app(adapter)
     async with TestClient(TestServer(app)) as cli:
         resp = await _post(cli, session_id, "/chat/stream", {"message": "hi", "reasoning_effort": "nonsense"})
@@ -287,7 +289,7 @@ async def test_bad_reasoning_effort_is_400_before_any_sse(adapter, session_db):
 
 @pytest.mark.asyncio
 async def test_unknown_model_is_400_model_not_available(adapter, session_db):
-    session_id = session_db.create_session("contract-model", "api_server")
+    session_id = seed_session(session_db, "contract-model", "api_server")
     runner = SimpleNamespace(_session_model_overrides={})
     run_agent = AsyncMock()
     adapter._run_agent = run_agent
@@ -305,7 +307,7 @@ async def test_unknown_model_is_400_model_not_available(adapter, session_db):
 
 @pytest.mark.asyncio
 async def test_known_model_installs_session_override(adapter, session_db):
-    session_id = session_db.create_session("contract-model-ok", "api_server")
+    session_id = seed_session(session_db, "contract-model-ok", "api_server")
     runner = SimpleNamespace(_session_model_overrides={})
 
     async def fake_run(**kwargs):
@@ -385,7 +387,7 @@ async def test_capabilities_exposes_keys_switchui_reads_directly(adapter):
 
 @pytest.mark.asyncio
 async def test_run_error_emits_error_event_with_message(adapter, session_db):
-    session_id = session_db.create_session("contract-error", "api_server")
+    session_id = seed_session(session_db, "contract-error", "api_server")
 
     async def fake_run(**kwargs):
         raise RuntimeError("boom")

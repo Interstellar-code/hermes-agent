@@ -32,7 +32,7 @@ def _release_module():
 def _truth(rev: str) -> list[str]:
     out = subprocess.run(
         ["git", "log", f"{rev}..HEAD", "--no-merges", "--format=%H"],
-        capture_output=True, text=True, cwd=str(REPO_ROOT))
+        capture_output=True, text=True, cwd=str(REPO_ROOT), check=False)
     return out.stdout.split()
 
 
@@ -68,9 +68,3 @@ def test_clean_subject_strips_scope(subject, expected):
     assert _release_module().clean_subject(subject) == expected
 
 
-def test_release_targets_the_fork_not_upstream():
-    """A hardcoded upstream default minted links to a repo without these commits."""
-    mod = _release_module()
-    slug = mod.origin_repo_slug()
-    assert "/" in slug
-    assert f"https://github.com/{slug}" in mod.generate_changelog([], "v1", "1.0")

@@ -6,7 +6,9 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from hermes_state import SessionDB
+from tests.fixtures.storage_read import session_row
+from tests.fixtures.storage_seed import seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from gateway.config import HomeChannel, Platform
 from gateway.session import build_session_key
 from tests.gateway.test_telegram_topic_mode import _make_runner, _make_source
@@ -43,7 +45,9 @@ async def test_existing_dm_topic_reuses_thread_and_inbound_key(tmp_path):
     adapter.create_handoff_thread.assert_not_called()
     expected_key = build_session_key(_make_source(thread_id="27865"))
     assert expected_key == f"agent:main:telegram:dm:{CHAT}:27865"
-    runner.session_store.switch_session.assert_called_once_with(expected_key, "web-session")
+    runner.session_store.switch_session.assert_called_once_with(
+        expected_key, "web-session", preserve_prompt_pin=False,
+    )
     src = captured["event"].source
     assert (src.chat_id, src.thread_id, src.chat_type, src.user_id) == (CHAT, "27865", "dm", CHAT)
     assert "from the web UI" in captured["event"].text
@@ -53,7 +57,7 @@ async def test_existing_dm_topic_reuses_thread_and_inbound_key(tmp_path):
 
 @pytest.mark.asyncio
 async def test_unknown_chat_is_refused(tmp_path):
-    runner, adapter, _ = _runner(tmp_path)
+    runner, _adapter, _ = _runner(tmp_path)
     with patch("gateway.channel_directory.DIRECTORY_PATH", tmp_path / "none.json"):
         with pytest.raises(RuntimeError, match="not a known telegram chat"):
             await runner._process_handoff(_row("telegram:555:1"))
@@ -81,42 +85,44 @@ async def test_directory_chat_allowed_and_chat_only_target_creates_thread(tmp_pa
 
 @pytest.mark.asyncio
 async def test_topic_mode_binding_is_repointed_to_handed_off_session(tmp_path):
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.enable_telegram_topic_mode(chat_id=CHAT, user_id=CHAT)
+    db = storage_handle(tmp_path)
+    db.routing.enable_topic_mode(chat_id=CHAT, user_id=CHAT)
     old_key = build_session_key(_make_source(thread_id="27865"))
-    db.create_session("old-session", "telegram")
-    db.create_session("web-session", "api_server")
-    db.bind_telegram_topic(chat_id=CHAT, thread_id="27865", user_id=CHAT, session_key=old_key,
-                           session_id="old-session")
+    seed_session(db, "old-session", "telegram")
+    seed_session(db, "web-session", "api_server")
+    db.routing.bind_topic(chat_id=CHAT, thread_id="27865", user_id=CHAT, session_key=old_key,
+                          session_id="old-session")
     runner, _, _ = _runner(tmp_path, session_db=db)
+    runner.session_store.peek_session_id.return_value = "web-session"  # the route the handoff switched
     await runner._process_handoff(_row(f"telegram:{CHAT}:27865", source="cli"))
-    binding = db.get_telegram_topic_binding(chat_id=CHAT, thread_id="27865")
-    assert binding["session_id"] == "web-session"
+    binding = db.routing.get_topic_binding(chat_id=CHAT, thread_id="27865")
+    assert binding.session_id == "web-session"
 
 
 def test_state_target_column_set_and_cleared(tmp_path):
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session("s1", "api_server")
-    assert db.request_handoff_status("s1", "telegram", f"telegram:{CHAT}:1") == "queued"
-    assert db.list_pending_handoffs()[0]["handoff_target"] == f"telegram:{CHAT}:1"
-    db.complete_handoff("s1")
-    assert db.get_session("s1")["handoff_target"] is None
-    db.request_handoff_status("s1", "telegram", f"telegram:{CHAT}:2")
-    db.fail_handoff("s1", "boom")
-    assert db.get_session("s1")["handoff_target"] is None
-    db.request_handoff_status("s1", "telegram")
-    assert db.get_session("s1")["handoff_target"] is None
+    db = storage_handle(tmp_path)
+    seed_session(db, "s1", "api_server")
+    assert db.coordination.request_handoff_status(session_id="s1", platform="telegram", target=f"telegram:{CHAT}:1") == "queued"
+    assert db.coordination.list_pending_handoffs()[0].target == f"telegram:{CHAT}:1"
+    db.coordination.complete_handoff(session_id="s1")
+    assert session_row(db, "s1")["handoff_target"] is None
+    db.coordination.request_handoff_status(session_id="s1", platform="telegram", target=f"telegram:{CHAT}:2")
+    db.coordination.fail_handoff(session_id="s1", error="boom")
+    assert session_row(db, "s1")["handoff_target"] is None
+    db.coordination.request_handoff_status(session_id="s1", platform="telegram")
+    assert session_row(db, "s1")["handoff_target"] is None
 
 
 @pytest.mark.parametrize("target,ok", [(f"telegram:{CHAT}:27865", True), ("discord:1:2", False)])
-def test_rpc_handoff_request_passes_validated_target(monkeypatch, target, ok):
+def test_rpc_handoff_request_passes_validated_target(tmp_path, monkeypatch, target, ok):
     import contextlib
 
     from gateway.config import GatewayConfig, PlatformConfig
     from tui_gateway import methods_session, server
 
     methods_session.register(server)
-    seen = {}
+    store = storage_handle(tmp_path)
+    seed_session(store, "web-session", "api_server")
 
     def load_config():
         config = GatewayConfig()
@@ -124,31 +130,23 @@ def test_rpc_handoff_request_passes_validated_target(monkeypatch, target, ok):
             platform=Platform.TELEGRAM, chat_id=CHAT, name="DM"))
         return config
 
-    class DB:
-        def get_session(self, key):
-            return {"id": key}
-
-        def expire_stale_handoffs(self):
-            return []
-
-        def request_handoff_status(self, key, platform, target=None):
-            seen["target"] = target
-            return "queued"
 
     @contextlib.contextmanager
     def db(_session):
-        yield DB()
+        yield store
 
     monkeypatch.setattr("gateway.config.load_gateway_config", load_config)
     monkeypatch.setattr(server, "_ensure_session_db_row", lambda _session: None)
     monkeypatch.setattr(server, "_session_db", db)
     server._sessions["handoff-target"] = {"running": False, "session_key": "web-session"}
     try:
-        resp = server.handle_request({"id": "1", "method": "handoff.request", "params": {
-            "session_id": "handoff-target", "platform": "telegram", "target": target}})
+        resp = server._methods["handoff.request"]("1", {
+            "session_id": "handoff-target", "platform": "telegram", "target": target})
     finally:
         server._sessions.pop("handoff-target", None)
     if ok:
-        assert resp["result"]["target"] == target and seen["target"] == target
+        assert resp["result"]["target"] == target
+        assert store.coordination.list_pending_handoffs()[0].target == target
     else:
-        assert resp["error"]["code"] == 4038 and "target" not in seen
+        assert resp["error"]["code"] == 4038
+        assert store.coordination.list_pending_handoffs() == ()

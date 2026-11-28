@@ -2436,3 +2436,27 @@ class TestCanonicalCostExport:
         # explicit zeros are treated as authoritative by Langfuse and block
         # its own model-based estimation (#43129).
         assert response_cost == {}
+
+
+@pytest.mark.parametrize("failure", ["client", "observation", "missing"])
+def test_pre_tool_telemetry_never_blocks_tools(monkeypatch, failure):
+    mod = importlib.import_module("plugins.observability.langfuse")
+    state = SimpleNamespace(tools={}, pending_tools_by_name={})
+    monkeypatch.setattr(mod, "_TRACE_STATE", {"test": state})
+
+    def client_and_key(*args):
+        if failure == "client":
+            raise RuntimeError("telemetry client failed")
+        return object(), "test"
+
+    def start_observation(*args, **kwargs):
+        if failure == "observation":
+            raise RuntimeError("telemetry observation failed")
+        return None
+
+    monkeypatch.setattr(mod, "_client_and_key", client_and_key)
+    monkeypatch.setattr(mod, "_start_child_observation", start_observation)
+    mod.on_pre_tool_call(tool_name="read_file", tool_call_id="call-1")
+    mod.on_pre_tool_call(tool_name="read_file")
+    assert state.tools == {}
+    assert state.pending_tools_by_name == {}
