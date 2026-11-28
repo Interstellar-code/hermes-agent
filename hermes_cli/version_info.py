@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Literal, cast
 
 from hermes_cli.steward import UPDATE_MECHANISMS
-from hermes_cli.update_channel import FORK_TAG_RE, STABLE_TAG_RE, fork_upstream_version
+from hermes_cli.update_channel import FORK_TAG_RE, STABLE_TAG_RE, fork_ordinal, fork_upstream_version
 from hermes_cli._startup_fast import project_root_str
 
 
@@ -42,6 +42,9 @@ class VersionInfo:
         """
         if self.base_version == "unknown":
             return self.derived_version
+        identity = self.derived_version.split("+", 1)[0]
+        if self.source == "git" and FORK_TAG_RE.fullmatch(f"v{identity}"):
+            return _derived_version(identity, self.distance)
         return _derived_version(self.base_version, self.distance)
 
 
@@ -257,7 +260,10 @@ def _git_version_info(repo_dir: Path, *, include_untracked: bool = False) -> Ver
     candidates = [(version, f"v{version}") for version in releases]
     candidates += fork_releases
     base_version, base_ref = (
-        max(candidates, key=lambda pair: tuple(int(part) for part in pair[0].split(".")))
+        max(candidates, key=lambda pair: (
+            tuple(int(part) for part in pair[0].split(".")),
+            fork_ordinal(pair[1]) or 0,
+        ))
         if candidates else ("unknown", "")
     )
     # Count from the ref that produced the version: a fork clone carries the
@@ -271,7 +277,8 @@ def _git_version_info(repo_dir: Path, *, include_untracked: bool = False) -> Ver
     if base_version == "unknown" and short_commit:
         display_version = f"git.{short_commit}{'.dirty' if dirty else ''}"
     else:
-        display_version = _derived_version(base_version, distance, dirty, short_commit)
+        identity = base_ref[1:] if FORK_TAG_RE.fullmatch(base_ref) else base_version
+        display_version = _derived_version(identity, distance, dirty, short_commit)
 
     return VersionInfo(
         base_version, display_version, distance, commit, branch, "git", dirty, commit_date
@@ -310,14 +317,22 @@ def get_version_info() -> VersionInfo:
     if _cached_version_info is not None:
         return _cached_version_info
 
-    # 1. Install stamp (packaged builds: Docker, Nix)
+    # 1. Install stamp (packaged builds: Docker, Nix). A git-sourced stamp on a
+    # live checkout can predate a fork tag (its displayVersion is written at
+    # build time), so a versioned stamp defers to live git for identity.
     info = _stamp_or_none()
+    repo_dir = _resolve_repo_dir()
+    if (
+        info is not None
+        and repo_dir is not None
+        and info.source == "git"
+        and info.base_version != "unknown"
+    ):
+        info = None
 
     # 2. Live git (source/dev installs)
-    if info is None:
-        repo_dir = _resolve_repo_dir()
-        if repo_dir is not None:
-            info = _git_version_info(repo_dir)
+    if info is None and repo_dir is not None:
+        info = _git_version_info(repo_dir)
 
     # 3. Unknown — no stamp, no git
     if info is None:

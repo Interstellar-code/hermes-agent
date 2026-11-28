@@ -377,7 +377,34 @@ def test_fork_only_clone_counts_from_the_fork_tag(tmp_path, monkeypatch):
     assert info.base_version == "0.23.4"
     assert info.distance == 1
     short = _git(repo, "rev-parse", "--short=7", "HEAD")
-    assert info.derived_version == f"0.23.4+1.g{short}"
+    assert info.derived_version == f"0.23.4.fork.1+1.g{short}"
+    assert info.display_version == "0.23.4.fork.1+1"
+
+
+def test_git_stamp_with_current_commit_uses_live_fork_identity(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path / "repo")
+    _git(repo, "tag", "v0.23.4.fork.2")
+    _commit(repo, "after-release")
+    commit = _git(repo, "rev-parse", "HEAD")
+    stamp_file = tmp_path / "install-stamp.json"
+    stamp_file.write_text(json.dumps({
+        "commit": commit,
+        "baseVersion": "0.23.4",
+        "displayVersion": "0.23.4+1",
+        "distance": 1,
+        "source": "git",
+        "updateMechanism": "self",
+    }), encoding="utf-8")
+    monkeypatch.setattr("hermes_cli.version_info._resolve_stamp_file", lambda: stamp_file)
+    monkeypatch.setattr("hermes_cli.version_info._resolve_repo_dir", lambda: repo)
+
+    info = get_version_info()
+
+    assert info.commit == commit
+    assert info.base_version == "0.23.4"
+    assert info.distance == 1
+    assert info.derived_version == f"0.23.4.fork.2+1.g{commit[:7]}"
+    assert info.display_version == "0.23.4.fork.2+1"
 
 
 def test_plain_stable_clone_still_resolves_its_version(tmp_path, monkeypatch):
@@ -389,7 +416,9 @@ def test_plain_stable_clone_still_resolves_its_version(tmp_path, monkeypatch):
     info = _resolve(repo, monkeypatch)
 
     assert info.base_version == "0.23.4"
+    assert info.derived_version == "0.23.4"
     assert info.distance == 0
+    assert info.display_version == "0.23.4"
 
 
 def test_fork_cut_of_a_newer_upstream_beats_an_older_plain_stable(
@@ -408,7 +437,29 @@ def test_fork_cut_of_a_newer_upstream_beats_an_older_plain_stable(
     info = _resolve(repo, monkeypatch)
 
     # 0.23.4 wins over 0.22.0; a stable-only selector would answer 0.22.0.
+    # Higher numeric core wins; for equal cores, the larger fork ordinal wins.
     assert info.base_version == "0.23.4"
-    assert info.derived_version.startswith("0.23.4+")
-    # Counted from a fork tag (1 or 2 commits back), never from v0.22.0 (3).
-    assert info.distance in (1, 2)
+    assert info.derived_version.startswith("0.23.4.fork.2+")
+    # Counted from fork.2 (one commit back), never from v0.22.0 (3).
+    assert info.distance == 1
+    assert info.display_version == "0.23.4.fork.2+1"
+
+
+def test_fork_ordinal_selection_is_numeric_and_beats_same_core_stable(
+    tmp_path, monkeypatch
+):
+    origin = _init_repo(tmp_path / "origin")
+    _git(origin, "tag", "v0.23.4.fork.2")
+    _commit(origin, "ten")
+    _git(origin, "tag", "v0.23.4.fork.10")
+    _git(origin, "tag", "v0.23.4")
+    _commit(origin, "after-release")
+    repo = _clone_of(origin, tmp_path / "clone")
+
+    info = _resolve(repo, monkeypatch)
+
+    short = _git(repo, "rev-parse", "--short=7", "HEAD")
+    assert info.base_version == "0.23.4"
+    assert info.derived_version == f"0.23.4.fork.10+1.g{short}"
+    assert info.display_version == "0.23.4.fork.10+1"
+    assert info.distance == 1

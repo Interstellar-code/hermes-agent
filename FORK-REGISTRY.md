@@ -332,6 +332,11 @@ upstream-equivalent rows.
 | **Image-routing reversal — verify before inherit** | Upstream behavior change reversing #29135 (aux-vision-backend route) | upstream `93de1d3430` (upstream-owned; fork gate) | n/a (an inherit decision) | Deliberate upstream behavior change, not fork work | 2026-09-11 | Confirm the new aux-vision-backend route matches the fork's expectations before accepting (Phase H turn-on/verify/inherit, user's call). |
 | **Fork release tag grammar (`vX.Y.Z.fork.N`)** | The fork publishes an upstream release plus a fork cut number; the tag names both. Upstream's `vX.Y.Z` tag is never pushed by the fork, so a fork tag cannot collide with it. | `hermes_cli/update_channel.py` (`FORK_TAG_RE`, `fork_ordinal`, `fork_upstream_version`), `hermes_cli/version_info.py` (`_git_version_info`), `scripts/install.sh` (`valid_stable_tag`), `scripts/install.ps1` (`Get-LatestStableRelease`), `scripts/releases/versioning.py` (`published_release_identity`) | `434e546786` | Upstream has no fork-tag concept; this is fork-only grammar | 2026-11-28 | `STABLE_TAG_RE` stays strict on purpose: a fork tag must never reach the stable feed, the Docker `stable`/`latest` aliases, or the source updater. Only ordering/display code accepts it, via `fork_upstream_version`. |
 
+Fork identity display: keep `base_version` numeric for comparisons, but preserve
+`X.Y.Z.fork.N` in both derived and display versions. For equal upstream cores,
+select the highest numeric fork ordinal and count distance from that exact tag.
+This includes source clones carrying both upstream and fork tags.
+
 ## §5 Registry maintenance protocol
 
 **Update-in-same-commit rule.** Any commit that adds, moves, or removes fork-owned surface — a new
