@@ -9,10 +9,11 @@ def _run_post_source_refresh(*, restart_after: bool = False) -> int:
     from hermes_cli.config import get_project_root
     from hermes_cli.source_completion import main as complete_source
     from pm.client import sync_venv
+    from pm.extras import first_generation_selection
 
     root = get_project_root()
     try:
-        sync_venv(explicit=True, project_root=root)
+        sync_venv(extras=first_generation_selection(root), explicit=True, project_root=root)
         result = complete_source(["--source", str(root), "--finish-update"])
         if result:
             return result

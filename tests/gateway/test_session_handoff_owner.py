@@ -46,6 +46,68 @@ async def test_handoff_to_telegram_queues_the_row_the_watcher_claims(tmp_path, m
 
 
 @pytest.mark.asyncio
+async def test_handoff_explicit_target_is_validated_and_visible_to_watcher(tmp_path, monkeypatch):
+    _telegram_home(tmp_path, monkeypatch)
+    _store, authority, owner = _owner(tmp_path, monkeypatch, handle=None)
+    ref = _local(authority, owner, tmp_path)
+    for target in ('discord:4242:123', 'telegram:', 123):
+        reply = await _call(owner, 'handoff.request', session_id=ref.session_id, platform='telegram', target=target)
+        assert reply['error']['data']['field'] == 'target', reply
+        assert not authority.persistence.coordination.list_pending_handoffs()
+    reply = await _call(owner, 'handoff.request', session_id=ref.session_id, platform='telegram',
+                        target=' telegram:4242:123 ')
+    assert reply['result']['target'] == 'telegram:4242:123', reply
+    pending = authority.persistence.coordination.list_pending_handoffs()
+    assert len(pending) == 1 and pending[0].target == 'telegram:4242:123'
+    authority.persistence.close()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('target,accepted', [('telegram:208214988:27865', True), ('telegram:555:1', False)])
+async def test_owner_target_reaches_watcher_destination(tmp_path, monkeypatch, target, accepted):
+    from gateway import run_adapters
+    from tests.gateway.test_handoff_explicit_target import _runner
+
+    _telegram_home(tmp_path, monkeypatch)
+    _store, authority, owner = _owner(tmp_path, monkeypatch, handle=None)
+    try:
+        ref = _local(authority, owner, tmp_path)
+        reply = await _call(owner, 'handoff.request', session_id=ref.session_id, platform='telegram', target=target)
+        assert reply['result']['queued'], reply
+
+        runner, adapter, captured = _runner(tmp_path, session_db=authority.persistence)
+        # Keep the real SQLite-backed route store; only the network adapter and model turn
+        # use the existing destination harness's stand-ins.
+        runner.session_store = _store
+        runner._running = True
+        monkeypatch.setattr('gateway.channel_directory.DIRECTORY_PATH', tmp_path / 'empty-directory.json')
+        real_sleep = asyncio.sleep
+
+        async def one_tick_sleep(seconds):
+            if seconds != 5:
+                runner._running = False
+            await real_sleep(0)
+
+        monkeypatch.setattr(run_adapters.asyncio, 'sleep', one_tick_sleep)
+        await asyncio.wait_for(runner._handoff_watcher(interval=0), timeout=5)
+        state = await _call(owner, 'handoff.state', session_id=ref.session_id)
+        if accepted:
+            assert state['result']['state'] == 'completed', state
+            source = captured['event'].source
+            assert (source.chat_id, source.thread_id) == ('208214988', '27865')
+            routed = await runner.async_session_store.get_or_create_session(source)
+            assert routed.session_id == ref.session_id
+            assert routed.session_key == 'agent:main:telegram:dm:208214988:27865'
+            assert adapter.send.await_count == 1
+        else:
+            assert state['result']['state'] == 'failed', state
+            assert 'not a known telegram chat' in state['result']['error']
+            assert not captured
+            adapter.send.assert_not_awaited()
+    finally:
+        authority.persistence.close()
+
+
+@pytest.mark.asyncio
 async def test_handoff_refuses_before_queueing_what_the_watcher_could_never_deliver(tmp_path, monkeypatch):
     _telegram_home(tmp_path, monkeypatch, home_channel=False)
     _store, authority, owner = _owner(tmp_path, monkeypatch, handle=None)

@@ -1,13 +1,13 @@
-"""`/reasoning show|hide` must be session-scoped by default and only persist to
-config.yaml with --global (parity with `/reasoning <level>` and `/fast`).
-`/reasoning full|clamp` have no session-scoped store on the CLI or gateway/TUI
-surface, so they must always save regardless of --global (see #225/#226 fork
-regression: an upstream adopt dropped the `explicit_global` gate and both
-toggle families saved unconditionally).
+"""Reasoning visibility is session-scoped unless --global persists the local default.
+
+The persisted CLI override must win over the shared display default on reload,
+without changing other platforms. Full/clamp still always persist (#225/#226).
 """
 
-from unittest.mock import patch
+import hermes_yaml as yaml
+import pytest
 
+from gateway.display_config import local_display_config, resolve_display_setting
 from hermes_cli.cli_commands_mixin import CLICommandsMixin
 
 
@@ -22,26 +22,59 @@ class _Stub(CLICommandsMixin):
         return None
 
 
-def test_hide_without_global_does_not_save():
+@pytest.fixture
+def config_path(tmp_path, monkeypatch):
+    import cli
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_CONFIG_BACKEND", "file")
+    monkeypatch.setattr(cli, "get_hermes_home", lambda: tmp_path)
+    path = tmp_path / "config.yaml"
+    path.write_text("display:\n  show_reasoning: true\n  reasoning_full: false\n")
+    return path
+
+
+@pytest.mark.parametrize(("command", "visible"), [("hide", False), ("show", True)])
+def test_visibility_without_global_only_changes_session(config_path, command, visible):
+    before = config_path.read_bytes()
     s = _Stub()
-    with patch("cli.save_config_value") as mock_save:
-        s._handle_reasoning_command("/reasoning hide")
-    assert s.show_reasoning is False
-    mock_save.assert_not_called()
+    s.show_reasoning = not visible
+
+    s._handle_reasoning_command(f"/reasoning {command}")
+
+    assert s.show_reasoning is visible
+    assert config_path.read_bytes() == before
 
 
-def test_hide_with_global_saves():
+@pytest.mark.parametrize(("command", "visible"), [("hide", False), ("show", True)])
+def test_global_visibility_survives_reload_without_changing_other_platforms(
+    config_path, command, visible
+):
+    # An existing local override must also be replaceable: writing only the shared
+    # default would leave the CLI reading its old, higher-precedence value.
+    config_path.write_text(yaml.safe_dump({"display": {
+        "show_reasoning": not visible,
+        "platforms": {"cli": {"show_reasoning": not visible}},
+    }}))
     s = _Stub()
-    with patch("cli.save_config_value") as mock_save:
-        s._handle_reasoning_command("/reasoning hide --global")
-    assert s.show_reasoning is False
-    mock_save.assert_called_once_with("display.show_reasoning", False)
+    s.show_reasoning = not visible
+
+    s._handle_reasoning_command(f"/reasoning {command} --global")
+
+    saved = yaml.safe_load(config_path.read_text())
+    assert s.show_reasoning is visible
+    # CLIInitMixin._init_display_options uses this overlay at startup.
+    assert local_display_config(saved["display"])["show_reasoning"] is visible
+    assert resolve_display_setting(saved, "cli", "show_reasoning") is visible
+    assert saved["display"]["show_reasoning"] is not visible
+    assert resolve_display_setting(saved, "telegram", "show_reasoning") is not visible
 
 
-def test_full_saves_without_global():
-    # reasoning_full has no session-scoped store; it must always save.
+def test_full_saves_without_global(config_path):
     s = _Stub()
-    with patch("cli.save_config_value") as mock_save:
-        s._handle_reasoning_command("/reasoning full")
+
+    s._handle_reasoning_command("/reasoning full")
+
     assert s.reasoning_full is True
-    mock_save.assert_called_once_with("display.reasoning_full", True)
+    saved = yaml.safe_load(config_path.read_text())
+    assert local_display_config(saved["display"])["reasoning_full"] is True

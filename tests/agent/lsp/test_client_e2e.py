@@ -12,9 +12,11 @@ import contextlib
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from agent.lsp import client as lsp_client
 from agent.lsp.client import _STREAM_LIMIT, LSPClient
 from agent.lsp.protocol import LSPProtocolError, LSPRequestError
 
@@ -51,6 +53,254 @@ async def test_client_lifecycle_clean(tmp_path: Path):
     finally:
         await client.shutdown()
     assert not client.is_running
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["none", "protocol_error", "cancel_protocol", "cancel_cleanup", "broken"])
+@pytest.mark.parametrize("graceful", [True, False])
+async def test_shutdown_keeps_pre_kill_grace(tmp_path, monkeypatch, interruption, graceful):
+    """Detached/broken clients still get bounded grace; cancellation must finish reaping."""
+    client = _client(tmp_path)
+    request_started = asyncio.Event()
+    wait_started = asyncio.Event()
+    finish_grace = asyncio.Event()
+    exited = asyncio.Event()
+    calls = []
+    proc = SimpleNamespace(pid=12345, returncode=None)
+
+    async def wait():
+        calls.append("wait")
+        if proc.returncode is None:
+            assert not reader.done(), "stdout drain stopped before the grace period"
+            assert not stderr.done(), "stderr drain stopped before the grace period"
+        wait_started.set()
+        if proc.returncode is None:
+            await finish_grace.wait()
+            if not graceful:
+                raise TimeoutError
+        await exited.wait()
+        return proc.returncode
+
+    def kill_tree(pid):
+        assert pid == proc.pid
+        calls.append("kill")
+        proc.returncode = -9
+        # kill_process_tree runs in a worker thread.
+        loop.call_soon_threadsafe(exited.set)
+        return True
+
+    async def request(method, params):
+        assert method == "shutdown"
+        request_started.set()
+        if interruption == "cancel_protocol":
+            await asyncio.Event().wait()
+        if interruption == "protocol_error":
+            raise LSPProtocolError("connection closed")
+
+    async def notify(method, params):
+        calls.append(method)
+
+    loop = asyncio.get_running_loop()
+    stderr = asyncio.create_task(asyncio.Event().wait())
+    reader = asyncio.create_task(asyncio.Event().wait())
+    proc.stdin = SimpleNamespace(is_closing=lambda: False)
+    proc.wait = wait
+    monkeypatch.setattr(client, "_proc", proc)
+    client._reader_task = reader
+    client._stderr_task = stderr
+    client._state = "error" if interruption == "broken" else "running"
+    monkeypatch.setattr(client, "_send_request", request)
+    import psutil
+    monkeypatch.setattr(psutil, "Process", lambda pid: SimpleNamespace(children=lambda **kw: []))
+    monkeypatch.setattr(client, "_send_notification", notify)
+    monkeypatch.setattr(lsp_client, "SHUTDOWN_GRACE", 10)
+    monkeypatch.setattr("agent.deadline.kill_process_tree", kill_tree)
+    monkeypatch.setattr(lsp_client, "stop_owned_group_survivors", lambda pid, **kw: calls.append("survivors"))
+    monkeypatch.setattr(lsp_client, "release_process_group_once_empty", lambda *a, **kw: calls.append("release"))
+    shutdown = asyncio.create_task(client.shutdown())
+    try:
+        if interruption == "cancel_protocol":
+            await asyncio.wait_for(request_started.wait(), timeout=5)
+            shutdown.cancel()
+        await asyncio.wait_for(wait_started.wait(), timeout=5)
+        if interruption == "cancel_cleanup":
+            shutdown.cancel()
+        if graceful:
+            proc.returncode = 0
+            exited.set()
+        finish_grace.set()
+        if interruption.startswith("cancel_"):
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(shutdown, timeout=5)
+        else:
+            await asyncio.wait_for(shutdown, timeout=5)
+        assert client.state == "stopped"
+        assert not client.is_running
+        assert proc.returncode == (0 if graceful else -9)
+        assert calls.count("kill") == (0 if graceful else 1)
+        if not graceful:
+            assert calls.index("wait") < calls.index("kill")
+        assert calls[-1] == ("survivors" if graceful else "release")
+        # A repeated shutdown must neither signal nor re-open the detached process.
+        before = list(calls)
+        await client.shutdown()
+        assert calls == before
+    finally:
+        finish_grace.set()
+        exited.set()
+        shutdown.cancel()
+        await asyncio.gather(shutdown, reader, stderr, return_exceptions=True)
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.live_system_guard_bypass  # the worker reparents when its launcher exits
+@pytest.mark.asyncio
+async def test_shutdown_reaps_workers_after_launcher_exits_during_grace(tmp_path, monkeypatch):
+    import signal
+
+    import psutil
+
+    from hermes_cli import process_identity
+    from tests.waiting import async_wait_until
+
+    worker_file = tmp_path / "worker.pid"
+    script = (
+        "import subprocess, sys; "
+        "p = subprocess.Popen([sys.executable, '-c', "
+        "'import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); signal.pause()'], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True); "
+        "open(sys.argv[1], 'w').write(str(p.pid)); sys.stdin.buffer.read(1)"
+    )
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", script, str(worker_file), stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True,
+    )
+    process_identity.own_process_groups([proc.pid])
+    client = _client(tmp_path)
+    client._proc = proc
+    client._state = "error"
+    wait = proc.wait
+
+    async def exit_during_wait():
+        assert proc.stdin is not None
+        proc.stdin.write(b"x")
+        await proc.stdin.drain()
+        return await wait()
+
+    monkeypatch.setattr(proc, "wait", exit_during_wait)
+    worker = None
+    try:
+        await async_wait_until(lambda: worker_file.exists() and worker_file.read_text(), timeout=5)
+        worker = psutil.Process(int(worker_file.read_text()))
+        await asyncio.wait_for(client.shutdown(), timeout=5)
+        assert proc.returncode == 0
+        await async_wait_until(
+            lambda: not worker.is_running() or worker.status() == psutil.STATUS_ZOMBIE, timeout=5,
+        )
+        assert client.state == "stopped"
+    finally:
+        if worker is not None:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                worker.kill()
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        await wait()
+        process_identity.release_process_group_once_empty(proc.pid, timeout=0)
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.live_system_guard_bypass  # the worker reparents when its intermediate parent exits
+@pytest.mark.asyncio
+async def test_shutdown_reaps_reparented_worker_while_launcher_lives(tmp_path, monkeypatch):
+    import signal
+    import psutil
+    from hermes_cli import process_identity
+    from tests.waiting import async_wait_until
+
+    worker_file = tmp_path / "worker.pid"
+    gate = tmp_path / "exit-parent"
+    intermediate = (
+        "import os, subprocess, sys; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import signal; signal.pause()'], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True); "
+        "open(sys.argv[1], 'w').write(str(p.pid)); "
+        "\nwhile not os.path.exists(sys.argv[2]):\n import time; time.sleep(0.01)\n"
+    )
+    launcher = (
+        "import subprocess, sys; "
+        "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2], sys.argv[3]], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+        "sys.stdin.buffer.read(1)"
+    )
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", launcher, intermediate, str(worker_file), str(gate),
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE, start_new_session=True,
+    )
+    process_identity.own_process_groups([proc.pid])
+    client = _client(tmp_path)
+    client._proc = proc
+    client._state = "error"
+    original_wait = proc.wait
+    worker = None
+
+    async def wait_for_reparent():
+        monkeypatch.setattr(proc, "wait", original_wait)
+        gate.touch()
+        await async_wait_until(lambda: worker.ppid() != intermediate_pid, timeout=5)
+        raise TimeoutError
+
+    try:
+        await async_wait_until(lambda: worker_file.exists() and worker_file.read_text(), timeout=5)
+        worker = psutil.Process(int(worker_file.read_text()))
+        intermediate_pid = worker.ppid()
+        monkeypatch.setattr(proc, "wait", wait_for_reparent)
+        monkeypatch.setattr(lsp_client, "SHUTDOWN_GRACE", 0.2)
+        await asyncio.wait_for(client.shutdown(), timeout=10)
+        await async_wait_until(lambda: not worker.is_running() or worker.status() == psutil.STATUS_ZOMBIE, timeout=5)
+        await asyncio.wait_for(original_wait(), timeout=5)
+    finally:
+        if worker is not None:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                worker.kill()
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        await original_wait()
+        process_identity.release_process_group_once_empty(proc.pid, timeout=0)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_drains_output_until_server_exits(tmp_path, monkeypatch):
+    """A server flushing more than stream capacity on exit must not be forcibly killed."""
+    script = (
+        "import runpy, sys\n"
+        "ns = runpy.run_path(sys.argv[1])\n"
+        "read = ns['main'].__globals__['read_message']\n"
+        "def read_and_flush():\n"
+        "    msg = read()\n"
+        "    if msg and msg.get('method') == 'exit':\n"
+        "        for _ in range(1024):\n"
+        "            sys.stderr.write('x' * 1024 + '\\n')\n"
+        "            sys.stderr.flush()\n"
+        "            ns['write_message']({'jsonrpc': '2.0', 'method': 'flush', 'params': 'x' * 1024})\n"
+        "    return msg\n"
+        "ns['main'].__globals__['read_message'] = read_and_flush\n"
+        "raise SystemExit(ns['main']())\n"
+    )
+    monkeypatch.setattr(lsp_client, "_STREAM_LIMIT", 4096)
+    monkeypatch.setattr(lsp_client, "SHUTDOWN_GRACE", 5)
+    client = LSPClient(server_id="flush", workspace_root=str(tmp_path),
+                       command=[sys.executable, "-c", script, MOCK_SERVER])
+    await client.start()
+    proc = client._proc
+    assert proc is not None
+    try:
+        await asyncio.wait_for(client.shutdown(), timeout=10)
+        assert proc.returncode == 0
+        assert client.state == "stopped"
+    finally:
+        await client.shutdown()
 
 
 @pytest.mark.asyncio

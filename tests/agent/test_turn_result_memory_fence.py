@@ -70,10 +70,18 @@ def test_leading_memory_block_is_not_in_final_response():
     assert result["final_response"] == "Auth restored."
 
 
-def test_inline_mention_of_the_tag_is_kept():
+def test_inline_mention_of_the_tag_is_sanitized():
+    # Completed replies use the strict sanitizer: even bare fence markers are internal metadata.
+    # Do not substitute the block-only streaming fence here: inline paired recall must stay private.
     text = "The <memory-context> tag wraps recalled memory in the prompt."
 
-    assert _run(text)["final_response"] == text
+    assert _run(text)["final_response"] == "The  tag wraps recalled memory in the prompt."
+
+
+def test_inline_paired_memory_context_is_not_in_final_response():
+    text = f"Before <memory-context>{SENTINEL}</memory-context> after."
+
+    assert _run(text)["final_response"] == "Before  after."
 
 
 def test_interim_commentary_drops_echoed_memory_block():

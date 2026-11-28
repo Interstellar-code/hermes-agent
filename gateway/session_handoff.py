@@ -81,11 +81,21 @@ async def check_settled(store, session_id):
 
 
 async def request(connection, ref, params):
-    _session(connection, ref, params, {'session_id', 'profile', 'platform'}, 'session:control')
+    _session(connection, ref, params, {'session_id', 'profile', 'platform', 'target'}, 'session:control')
     platform_name = params.get('platform')
     if not isinstance(platform_name, str) or not platform_name.strip():
         raise HandoffRefusal('invalid_params', 'platform required', field='platform')
     platform_name = platform_name.strip().lower()
+    target = params.get('target')
+    if target is not None and not isinstance(target, str):
+        raise HandoffRefusal('invalid_params', 'target must be a string', field='target')
+    target = target.strip() or None if target else None
+    if target:
+        from gateway.delivery import DeliveryTarget
+        parsed = DeliveryTarget.parse(target)
+        if parsed.unknown_platform or parsed.platform.value != platform_name or not parsed.chat_id:
+            raise HandoffRefusal('invalid_params', f"target must look like '{platform_name}:<chat_id>[:<thread_id>]'",
+                                 field='target')
     live = connection.authority.sessions[ref.session_id]
     if live.task is not None and not live.task.done():
         # The watcher's repoint and synthetic turn would race the running one.
@@ -95,7 +105,8 @@ async def request(connection, ref, params):
     def write():
         home = _destination(platform_name)
         try:
-            queued = coordination.request_handoff(session_id=ref.session_id, platform=platform_name, require_settled=True)
+            queued = coordination.request_handoff(session_id=ref.session_id, platform=platform_name, target=target,
+                                                   require_settled=True)
         except HandoffUnsettled as exc:
             raise _unsettled(exc) from None
         if not queued:
@@ -103,7 +114,10 @@ async def request(connection, ref, params):
                            field='handoff')
         return home
     home = await asyncio.to_thread(write)
-    return {'queued': True, 'session_key': ref.session_id, 'platform': platform_name, 'home_name': home.name}
+    result = {'queued': True, 'session_key': ref.session_id, 'platform': platform_name, 'home_name': home.name}
+    if target is not None:
+        result['target'] = target
+    return result
 
 
 async def state(connection, ref, params):

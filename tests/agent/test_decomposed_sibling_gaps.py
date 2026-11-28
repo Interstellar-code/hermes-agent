@@ -18,15 +18,6 @@ import pytest
 
 # --- #150: memory-context must not leak through a non-streamed final response ---
 
-def test_final_response_is_scrubbed_of_memory_context():
-    """The streaming path has StreamingContextScrubber; a non-streamed response
-    never passes through it, so a model echoing its injected context would leak
-    the whole block verbatim."""
-    import inspect
-    from agent import turn_final_response
-    src = inspect.getsource(turn_final_response)
-    assert "sanitize_context(assistant_message.content" in src, \
-        "final_response is assigned without scrubbing injected context (#150)"
 
 
 def test_sanitize_context_actually_removes_the_span():

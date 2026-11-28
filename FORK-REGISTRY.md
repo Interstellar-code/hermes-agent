@@ -17,9 +17,10 @@ historical, not a complete semantic audit against R.
 The `agent_id` HTTP projection and parent-filtered pinned backfill regressions found
 in R were corrected in follow-up `b65c7f17da`. The focused
 `tests/gateway/test_agent_id_propagation.py` passes (12 tests). R remains unchanged.
-The full fork-drop scan completed with exit 1 and 4,088 findings; adoption noise and
-fork contracts remain partially dispositioned. Full suite and host/credential checks
-are incomplete. Rohit approved adopting the claim-based release architecture,
+The full fork-drop scan completed with exit 1 and 4,088 output lines (4,048
+candidate rows, including repeat attributions); adoption noise and fork contracts
+remain partially dispositioned. Full suite and host/credential checks are incomplete.
+Rohit approved adopting the claim-based release architecture,
 retiring obsolete bump/lock tests, follow-up commits, and contract-derived checks
 instead of the full suite. Host/credential checks and publication remain unapproved.
 
@@ -34,6 +35,31 @@ the drifted store silently. None of these dispositions is a passing verification
 Delegation's fork-owned `agent_id` is a reserved core task parameter under upstream's
 provider routing and persists through live and durable continuations; older records
 recover the value from their session marker. Verification is pending.
+**v0.23.4 follow-up, 2026-11-28 (uncommitted):** the shared-owner
+`handoff.request` now accepts the fork's optional explicit destination, validates
+its platform/chat shape and persists it for the existing watcher. The sidecar
+already retained this contract; checked-in Desktop/CLI callers currently omit
+the optional target. Authorization, settled-work checks and watcher destination
+allowlisting remain in force. Focused verification is recorded in the sync report;
+this is not a release-readiness stamp.
+**Strict-update follow-up, 2026-11-28 (uncommitted):** the fork's dashboard
+dependency refresh now requests the package manager's first-generation whole
+selection (`all`) when no selection is recorded, and otherwise retains the
+recorded selection. This prevents a first strict refresh from silently syncing
+core only. Failures continue to prevent restart. Actual host refresh/restart
+and foreign-ownership handling remain unverified.
+**Dashboard profile-safety follow-up, 2026-11-28 (uncommitted):** destructive
+routes now treat `current` like an omitted selector under multiplexing. Previously
+it bypassed the explicit-profile guard while spawning without `-p`, leaving the
+child to use its implicit profile. Named-profile behavior remains unchanged.
+
+**LSP shutdown follow-up, 2026-11-28 (uncommitted):** restore a bounded
+pre-kill process-exit grace during normal, failed and cancelled shutdown, while
+retaining upstream process-tree cleanup. Cancellation shields reaping before
+propagating. Focused verification is recorded in the sync report.
+
+
+
 **Memory policy risk, unverified for release:** the pinned Mnemosyne engine seeds `cron`
 into `skip_contexts`, while its provider's passive-cron default excludes it. Seeded
 configuration therefore causes full cron initialization skip unless configured otherwise;

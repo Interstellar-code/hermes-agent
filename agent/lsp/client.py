@@ -20,7 +20,9 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
 from urllib.parse import quote, unquote
 
 from hermes_cli._subprocess_compat import windows_hide_flags
-from hermes_cli.process_identity import own_process_groups, register_child, release_process_group_once_empty
+from hermes_cli.process_identity import (
+    own_process_groups, register_child, release_process_group_once_empty, stop_owned_group_survivors,
+)
 
 from agent.lsp.protocol import (
     ERROR_CONTENT_MODIFIED, ERROR_METHOD_NOT_FOUND, LSPProtocolError, LSPRequestError, classify_message,
@@ -39,7 +41,7 @@ DIAGNOSTICS_DOCUMENT_WAIT = 5.0
 DIAGNOSTICS_FULL_WAIT = 10.0
 DIAGNOSTICS_REQUEST_TIMEOUT = 3.0
 PUSH_DEBOUNCE = 0.15
-SHUTDOWN_GRACE = 1.0  # seconds after `exit` before SIGTERM, and between SIGTERM and SIGKILL
+SHUTDOWN_GRACE = 1.0  # seconds before forced tree cleanup, and to reap afterward
 # Retry policy for transient ContentModified errors: 0.5, 1.0, 2.0s.
 MAX_CONTENT_MODIFIED_RETRIES = 3
 RETRY_BASE_DELAY = 0.5
@@ -412,8 +414,7 @@ class LSPClient:
             await self._send_notification("workspace/didChangeConfiguration", {"settings": self._init_options})
 
     async def shutdown(self) -> None:
-        """Best-effort graceful shutdown: ``shutdown`` + ``exit``, wait ``SHUTDOWN_GRACE`` for the
-        server to honour ``exit``, then SIGTERM/SIGKILL.  Idempotent."""
+        """Best-effort graceful shutdown: ``shutdown`` + ``exit``, then bounded process cleanup.  Idempotent."""
         if self._stopping:
             return
         self._stopping = True
@@ -427,20 +428,60 @@ class LSPClient:
                     await self._send_notification("exit", None)
                 except Exception:
                     pass
-                # Signalling right after ``exit`` races the server's own exit: needless SIGTERM
-                # noise for well-behaved servers and, on Darwin, a reaped-and-reused PID target.
-                if (proc := self._proc) is not None and proc.returncode is None:
-                    with contextlib.suppress(asyncio.TimeoutError):
-                        await asyncio.wait_for(proc.wait(), timeout=SHUTDOWN_GRACE)
         finally:
             self._state = "stopped"
-            await self._cleanup_process()
+            # A manager timeout must not interrupt reaping after detaching this client.
+            cleanup = asyncio.create_task(self._cleanup_process())
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await cleanup
+                raise
 
     async def _cleanup_process(self) -> None:
         async with self._cleanup_lock:
+            # Once the launcher exits, reparenting loses tree ancestry (including on Windows
+            # and for workers in another process group). Retain identity-checked handles.
+            def descendants():
+                try:
+                    import psutil
+                except ImportError:
+                    return []
+                try:
+                    return psutil.Process(proc.pid).children(recursive=True)
+                except psutil.Error:
+                    return []
+
+            def stop_descendants(processes):
+                from agent.deadline import _process_tree_snapshot
+                import psutil
+
+                for process in reversed(processes):
+                    try:
+                        # Freeze the identity-checked root before snapshotting by PID, so it
+                        # cannot fork or exit and leave a reused PID between those steps.
+                        process.suspend()
+                        try:
+                            with _process_tree_snapshot(process.pid, hard_kill=True) as children:
+                                for child in reversed(children):
+                                    with contextlib.suppress(psutil.Error):
+                                        child.kill()
+                                process.kill()
+                        finally:
+                            with contextlib.suppress(psutil.Error):
+                                process.resume()
+                    except psutil.Error:
+                        pass
+
+            proc = self._proc
+            children = await asyncio.to_thread(descendants) if proc is not None and proc.returncode is None else []
+            # Keep drains alive during grace so a server can flush before exiting.
+            if proc is not None and proc.returncode is None:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(proc.wait(), timeout=SHUTDOWN_GRACE)
             tasks = [self._reader_task, self._stderr_task]
             self._reader_task = self._stderr_task = None
-            proc, self._proc = self._proc, None
+            self._proc = None
             live = [t for t in tasks if t is not None and not t.done() and t is not asyncio.current_task()]
             for t in live:
                 t.cancel()
@@ -450,14 +491,18 @@ class LSPClient:
             if proc.returncode is not None:
                 if self._exit_code is None:
                     self._exit_code = proc.returncode
-                release_process_group_once_empty(proc.pid, timeout=0)
+                if children:
+                    await asyncio.to_thread(stop_descendants, children)
+                # A launcher can exit during grace while workers remain in its owned group.
+                await asyncio.to_thread(stop_owned_group_survivors, proc.pid, grace=0)
                 return
             try:
-                # ``shutdown`` has already given the protocol a grace period.  Hard-kill
-                # the tree while its ancestry is still observable: waiting for the launcher
-                # after SIGTERM can let an ignoring descendant become reparented and escape.
+                # Hard-kill the tree while its ancestry is still observable: waiting
+                # after SIGTERM can let an ignoring descendant be reparented and escape.
                 # Windows maps this to a synchronous taskkill /T /F (up to 15s), so the
                 # kill runs off the event loop.
+                if children:
+                    await asyncio.to_thread(stop_descendants, children)
                 from agent.deadline import kill_process_tree
 
                 if not await asyncio.to_thread(kill_process_tree, proc.pid):

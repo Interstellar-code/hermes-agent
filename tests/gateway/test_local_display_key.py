@@ -122,7 +122,7 @@ def test_classic_cli_display_reads_the_local_key():
     assert local_display_config({'show_reasoning': True})['show_reasoning'] is True
 
 
-def test_classic_cli_reasoning_hide_saves_the_local_key(monkeypatch):
+def test_classic_cli_reasoning_hide_global_saves_the_local_key(monkeypatch):
     from hermes_cli import cli_commands_mixin as mixin
 
     saved = {}
@@ -131,7 +131,7 @@ def test_classic_cli_reasoning_hide_saves_the_local_key(monkeypatch):
     cli = object.__new__(mixin.CLICommandsMixin)
     cli.agent = None
     cli.show_reasoning = True
-    cli._handle_reasoning_command('/reasoning hide')
+    cli._handle_reasoning_command('/reasoning hide --global')
     assert saved == {'display.platforms.cli.show_reasoning': False}
     assert cli.show_reasoning is False
 

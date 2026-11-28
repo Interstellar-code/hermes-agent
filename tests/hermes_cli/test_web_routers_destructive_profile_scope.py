@@ -211,12 +211,13 @@ DESTRUCTIVE = {
 }
 
 
+@pytest.mark.parametrize("profile", ["", "current", " CuRrEnT "])
 @pytest.mark.parametrize("route", sorted(DESTRUCTIVE))
 def test_destructive_route_refuses_an_unnamed_profile_while_multiplexing(
-    client, homes, seams, multiplexed, tmp_path, route
+    client, homes, seams, multiplexed, tmp_path, route, profile
 ):
-    """No profile named + several served = refused, and provably nothing happened."""
-    resp = DESTRUCTIVE[route](client, "", tmp_path)
+    """No concrete profile + several served = refused, and provably nothing happened."""
+    resp = DESTRUCTIVE[route](client, profile, tmp_path)
 
     assert resp.status_code == 400, resp.text
     assert seams == {"spawn": [], "db": [], "pool_home": []}, f"{route} reached a backend anyway"
@@ -305,8 +306,9 @@ def test_a_request_for_another_profile_arms_the_guard(client, homes):
     assert (homes["launch"] / "memories" / "MEMORY.md").exists()
 
 
+@pytest.mark.parametrize("profile", ["", "current", " CuRrEnT "])
 def test_unnamed_profile_still_means_the_launch_profile_on_a_single_profile_host(
-    client, homes, monkeypatch, tmp_path
+    client, homes, monkeypatch, tmp_path, profile
 ):
     """A plain ``hermes serve`` has nothing to confuse: `curl` with no profile is unchanged."""
     from agent.secret_scope import is_multiplex_active
@@ -319,7 +321,7 @@ def test_unnamed_profile_still_means_the_launch_profile_on_a_single_profile_host
     assert activate_multi_profile_hosting_eagerly() is False
     assert not is_multiplex_active()
 
-    resp = client.post("/api/memory/reset", json={"target": "all"})
+    resp = client.post(f"/api/memory/reset{_q(profile)}", json={"target": "all"})
 
     assert resp.status_code == 200, resp.text
     assert not (homes["launch"] / "memories" / "MEMORY.md").exists()
