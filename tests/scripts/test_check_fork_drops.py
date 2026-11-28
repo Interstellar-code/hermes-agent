@@ -285,6 +285,14 @@ def test_cat_file_partial_reads_and_failures(monkeypatch):
     with pytest.raises(RuntimeError, match='git cat-file failed'):
         scan([oid], {b'bcde'})
 
+    def with_diagnostic(*args, **kwargs):
+        kwargs['stderr'].write(b'object access warning\n')
+        return Process(good)
+
+    monkeypatch.setattr(subprocess, 'Popen', with_diagnostic)
+    with pytest.raises(RuntimeError, match='object access warning'):
+        scan([oid], {b'bcde'})
+
 
 def test_grep_diagnostic_is_not_silently_a_nonmatch(monkeypatch):
     import runpy

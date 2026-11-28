@@ -35,25 +35,28 @@ the drifted store silently. None of these dispositions is a passing verification
 Delegation's fork-owned `agent_id` is a reserved core task parameter under upstream's
 provider routing and persists through live and durable continuations; older records
 recover the value from their session marker. Verification is pending.
-**v0.23.4 follow-up, 2026-11-28 (uncommitted):** the shared-owner
+**v0.23.4 follow-up, 2026-11-28 (`3cc0ec81b7`):** the shared-owner
 `handoff.request` now accepts the fork's optional explicit destination, validates
 its platform/chat shape and persists it for the existing watcher. The sidecar
 already retained this contract; checked-in Desktop/CLI callers currently omit
 the optional target. Authorization, settled-work checks and watcher destination
 allowlisting remain in force. Focused verification is recorded in the sync report;
 this is not a release-readiness stamp.
-**Strict-update follow-up, 2026-11-28 (uncommitted):** the fork's dashboard
+**Strict-update follow-up, 2026-11-28 (`3cc0ec81b7`):** the fork's dashboard
 dependency refresh now requests the package manager's first-generation whole
 selection (`all`) when no selection is recorded, and otherwise retains the
 recorded selection. This prevents a first strict refresh from silently syncing
 core only. Failures continue to prevent restart. Actual host refresh/restart
 and foreign-ownership handling remain unverified.
-**Dashboard profile-safety follow-up, 2026-11-28 (uncommitted):** destructive
+Rohit accepted the fail-closed refresh policy on 2026-11-28: an unsupported
+requested extra can now abort refresh and prevent restart instead of falling back
+to a partial optional-extras installation. Host lifecycle remains unverified.
+**Dashboard profile-safety follow-up, 2026-11-28 (`3cc0ec81b7`):** destructive
 routes now treat `current` like an omitted selector under multiplexing. Previously
 it bypassed the explicit-profile guard while spawning without `-p`, leaving the
 child to use its implicit profile. Named-profile behavior remains unchanged.
 
-**LSP shutdown follow-up, 2026-11-28 (uncommitted):** restore a bounded
+**LSP shutdown follow-up, 2026-11-28 (`3cc0ec81b7`):** restore a bounded
 pre-kill process-exit grace during normal, failed and cancelled shutdown, while
 retaining upstream process-tree cleanup. Cancellation shields reaping before
 propagating. Focused verification is recorded in the sync report.
@@ -343,6 +346,10 @@ longer exist anywhere in `--after` (default `HEAD`). Exit 1 lists drops; allowli
 to verify that pinned fork-only core seams still exist (with `--after <worktree>` to check an uncommitted tree).
 
 **Scanner inspection errors — 2026-11-27:** `extract_added()` uses the checked `git()` helper, so a failed `git show` raises instead of silently contributing no candidates. Covered by `tests/scripts/test_check_fork_drops.py::test_failed_commit_inspection_raises`. Merge-resolution and non-Python coverage still require independent review. Scanner follow-up provenance: `b65c7f17daa5e53746b8e8d7c998b15c7134b527`.
+
+**Scanner diagnostic correction, 2026-11-28:** the snapshot blob reader now rewinds
+its temporary stderr file before inspecting diagnostics. The prior full scan did not
+reliably detect exit-zero Git diagnostics; its execution is not a passing gate.
 
 **Upgrade checklist (run all three before merging an upgrade).**
 1. *Missing-parts check* — `scripts/check_fork_drops.py` (above). Two one-hour timeouts established that repeated tree grep was not a viable full-range gate. Snapshot inspection resolves immutable commits, performs one constant-size, path/attribute-aware Git symbol scan, then verifies each candidate's original ERE only against its narrowed blob bucket. Literals stream through regular-file blobs (including binary and excluded paths), using bounded escaped Python byte-regex unions and overlapping chunk windows. Matched literals retire immediately, but all object frames are still read and checked. Raw NUL path framing avoids quoted-path/colon ambiguity; malformed objects, partial reads and Git diagnostics fail closed. Candidate attribution and before/after subtraction are unchanged. **Unverified:** no new timings/full scan yet; compare small fixed ranges and scaled synthetic literals with the previous implementation before another deadline-bound full-range run. Remaining costs: candidate-dependent exact Git subprocesses, broad-hit output/path/blob incidence memory, and regex work proportional to the number of pending 256-literal batches; this is not a linear-time automaton. Inherited locale and Git binary/diff-driver semantics remain authoritative. Candidate extraction still excludes merges, non-Python changes and the registered submodule; submodule seams still inspect their checked-out worktree. An unfinished run remains an unmet gate.

@@ -368,6 +368,7 @@ def _scan_blobs(oids: list[str], literals: set[bytes]) -> set[bytes]:
             proc.wait()
             if close_error is not None and not active_error:
                 raise close_error
+        err.seek(0)
         diagnostics = err.read().strip()
         if proc.returncode != 0 or diagnostics:
             raise RuntimeError(f"git cat-file failed: {diagnostics.decode('utf-8', 'replace')}")
