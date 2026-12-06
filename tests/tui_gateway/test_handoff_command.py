@@ -5,7 +5,7 @@ longer than the slash worker's own deadline -- so over slash.exec the worker
 was always killed first and the CLI's cleanup never ran. _slash_exec_handoff
 in methods_tools.py fixes this by answering /handoff in-process via the
 non-blocking handoff.request RPC (already used by the desktop client), the
-same way /yolo and /subgoal are answered in-process instead of falling
+same way /yolo and /goal are answered in-process instead of falling
 through to session["slash_worker"].
 """
 
@@ -117,9 +117,3 @@ def test_rpc_routed_commands_includes_handoff(server):
     silently re-route /handoff to the slash worker (#221)."""
     assert "handoff" in server._RPC_ROUTED_COMMANDS
 
-
-def test_dispatch_routed_commands_includes_subgoal(server):
-    """Guard: _DISPATCH_ROUTED_COMMANDS must list 'subgoal' for parity with
-    the fork's routing set, even though _PENDING_INPUT_COMMANDS already
-    covers subgoal's routing today."""
-    assert "subgoal" in server._DISPATCH_ROUTED_COMMANDS

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Optional
 
 from .pool import _current_agent_var, evict, get_pool
 from .stubs import mix_full_and_stubs, is_stub_schema, _server_in_set
@@ -23,21 +23,21 @@ logger = logging.getLogger(__name__)
 # never cleaned up on evict().  See Interstellar-code/hermes-agent#29.
 
 
-def _load_root() -> Dict[str, Any]:
+def _load_root() -> dict[str, Any]:
     """Read the whole config once (no deepcopy); tolerate missing config."""
     try:
-        from hermes_cli.config import load_config_readonly  # noqa: PLC0415
+        from hermes_cli.config import load_config_readonly
         return load_config_readonly() or {}
     except Exception:
         return {}
 
 
-def _load_config() -> Dict[str, Any]:
+def _load_config() -> dict[str, Any]:
     """Read ``mcp`` config block; tolerate missing config."""
     return _load_root().get("mcp", {}) or {}
 
 
-def _lazy_mode(cfg: Dict[str, Any]) -> str:
+def _lazy_mode(cfg: dict[str, Any]) -> str:
     """Normalize ``mcp.lazy_loading`` to 'off' | 'on' | 'auto'.
 
     Accepts booleans (legacy) and the strings on/off/auto/true/false.
@@ -56,7 +56,7 @@ def _lazy_mode(cfg: Dict[str, Any]) -> str:
     return "on" if val else "off"
 
 
-def _schema_tokens(schema: Dict[str, Any]) -> int:
+def _schema_tokens(schema: dict[str, Any]) -> int:
     """Cheap tokenizer-free schema cost estimate (chars/4)."""
     try:
         return len(json.dumps(schema)) // 4
@@ -64,7 +64,7 @@ def _schema_tokens(schema: Dict[str, Any]) -> int:
         return 0
 
 
-def _eligible_servers(mcp_servers: Optional[Dict[str, Any]] = None) -> Optional[Set[str]]:
+def _eligible_servers(mcp_servers: Optional[dict[str, Any]] = None) -> Optional[set[str]]:
     """Return the set of MCP server names that should be stubbed.
 
     Reads the top-level ``mcp_servers`` config block (the real shape
@@ -77,7 +77,7 @@ def _eligible_servers(mcp_servers: Optional[Dict[str, Any]] = None) -> Optional[
         mcp_servers = _load_root().get("mcp_servers", {}) or {}
     if not mcp_servers:
         return None
-    eligible: Set[str] = set()
+    eligible: set[str] = set()
     for name, spec in mcp_servers.items():
         if isinstance(spec, dict) and spec.get("lazy") is False:
             # Per-server explicit opt-out — log if description is set (M4).
@@ -91,11 +91,11 @@ def _eligible_servers(mcp_servers: Optional[Dict[str, Any]] = None) -> Optional[
     return eligible
 
 
-def _server_descriptions(mcp_servers: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
+def _server_descriptions(mcp_servers: Optional[dict[str, Any]] = None) -> dict[str, str]:
     """Return configured per-server descriptions (may be empty dict)."""
     if mcp_servers is None:
         mcp_servers = _load_root().get("mcp_servers", {}) or {}
-    result: Dict[str, str] = {}
+    result: dict[str, str] = {}
     for name, spec in mcp_servers.items():
         if isinstance(spec, dict):
             desc = spec.get("description")
@@ -105,10 +105,10 @@ def _server_descriptions(mcp_servers: Optional[Dict[str, Any]] = None) -> Dict[s
 
 
 def transform_tools(
-    tools: List[Dict[str, Any]],
+    tools: list[dict[str, Any]],
     agent: Any = None,
     **_kwargs: Any,
-) -> Optional[List[Dict[str, Any]]]:
+) -> Optional[list[dict[str, Any]]]:
     """Return a tool list with un-promoted MCP tools replaced by stubs.
 
     Returns ``None`` when lazy loading is disabled, when the agent has
@@ -140,7 +140,7 @@ def transform_tools(
         # don't lose it between calls.
         if agent is not None:
             try:
-                setattr(agent, "_mcp_lazy_pool", pool)
+                agent._mcp_lazy_pool = pool
             except Exception:
                 pass
 
@@ -265,10 +265,10 @@ def transform_tools(
 
 def pre_tool_call(
     tool_name: str = "",
-    args: Optional[Dict[str, Any]] = None,
+    args: Optional[dict[str, Any]] = None,
     session_id: str = "",
     **_kwargs: Any,
-) -> Optional[Dict[str, Any]]:
+) -> Optional[dict[str, Any]]:
     """Auto-promote a single tool if it's a stub and the agent is in lazy mode.
 
     Implements CRITICAL #1: when the model calls an MCP tool directly without
@@ -323,7 +323,7 @@ def pre_tool_call(
                 # promoted vs unpromoted cases explicitly.
                 server_name = tool_name[len("mcp_server_"):].strip()
                 if server_name and pool.is_server_promoted(server_name):
-                    from tools.mcp_tool_schema import mcp_prefixed_tool_name  # noqa: PLC0415
+                    from tools.mcp.schema import mcp_prefixed_tool_name
                     prefix = mcp_prefixed_tool_name(server_name, "")
                     concrete = sorted(t for t in valid if t.startswith(prefix))
                     hint = ", ".join(concrete[:8]) or "(use the mcp__<server>__<tool> names from the tool list)"
@@ -369,7 +369,7 @@ def pre_tool_call(
             return None  # unknown tool — let normal dispatch surface the error
 
         # Auto-promote the single tool (Q7: single tool, NOT whole server).
-        from .promote import promote_tools  # noqa: PLC0415
+        from .promote import promote_tools
         promote_tools(agent, [tool_name])
         logger.info(
             "mcp_lazy: pre_tool_call auto-promoted '%s'; blocking with next-turn retry (Q8)",
@@ -387,7 +387,7 @@ def pre_tool_call(
         return None
 
 
-def on_session_reset(session_id: str = None, **_kwargs: Any) -> None:
+def on_session_reset(session_id: str | None = None, **_kwargs: Any) -> None:
     """Drop the previous session's pool.
 
     cli.py fires this AFTER agent.session_id has rotated to the new

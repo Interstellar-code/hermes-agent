@@ -35,7 +35,7 @@ from gateway.platforms.api_server import (
 from gateway.platforms.api_server_runs import _RunStream
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_session
-from tools import approval as approval_mod
+from approval import gate as approval_mod
 
 
 AUTH = {"Authorization": "Bearer test-key"}
@@ -400,7 +400,7 @@ async def test_session_stream_never_emits_a_raw_credential(adapter, session_db):
 
 
 def test_approval_record_expires_at_uses_configured_timeout():
-    with patch("tools.approval._get_approval_timeout", return_value=180):
+    with patch("approval.context._get_approval_timeout", return_value=180):
         record = _build_approval_record(
             {"command": "x"},
             approval_id="approval_1",
@@ -434,7 +434,7 @@ async def test_session_stream_disconnect_keeps_approval_resolvable(adapter, sess
 
     async with TestClient(TestServer(_app(adapter))) as cli:
         with patch.object(adapter, "_create_agent", return_value=agent):
-            with patch("tools.approval._get_approval_timeout", return_value=120):
+            with patch("approval.context._get_approval_timeout", return_value=120):
                 resp = await cli.post(
                     f"/api/sessions/{session_id}/chat/stream",
                     json={"message": "install the unit file"},
@@ -490,7 +490,7 @@ async def test_stream_teardown_leaves_a_sibling_approval_answerable(adapter, ses
     quick.session_id = None
 
     async with TestClient(TestServer(_app(adapter))) as cli:
-        with patch("tools.approval._get_approval_timeout", return_value=120):
+        with patch("approval.context._get_approval_timeout", return_value=120):
             with patch.object(adapter, "_create_agent", return_value=blocking):
                 blocked = await cli.post(
                     f"/api/sessions/{session_id}/chat/stream",
@@ -668,7 +668,7 @@ async def test_exact_request_resolution_keeps_other_approval_records(adapter):
     adapter._run_statuses[run_id] = {"run_id": run_id, "status": "waiting_for_approval"}
 
     async with TestClient(TestServer(_app(adapter))) as cli:
-        with patch("tools.approval.resolve_gateway_approval", return_value=1) as resolve, \
+        with patch("approval.gate.resolve_gateway_approval", return_value=1) as resolve, \
              patch.object(adapter, "_persist_approval_receipt") as receipt:
             response = await cli.post(
                 f"/v1/runs/{run_id}/approval",
@@ -690,7 +690,7 @@ async def test_exact_request_resolution_keeps_other_approval_records(adapter):
 
 def _seed(adapter, run_id, *, approval_id, profile=None, expires_in=60.0, now=None):
     now = time.time() if now is None else now
-    with patch("tools.approval._get_approval_timeout", return_value=expires_in):
+    with patch("approval.context._get_approval_timeout", return_value=expires_in):
         record = _build_approval_record(
             dict(_TERMINAL_APPROVAL),
             approval_id=approval_id,
@@ -838,7 +838,7 @@ async def test_pending_list_excludes_resolved_approvals(adapter):
     adapter._run_approval_sessions[run_id] = "sess-x"
 
     async with TestClient(TestServer(_app(adapter))) as cli:
-        with patch("tools.approval.resolve_gateway_approval", return_value=1), \
+        with patch("approval.gate.resolve_gateway_approval", return_value=1), \
              patch.object(adapter, "_persist_approval_receipt"):
             resolve = await cli.post(
                 f"/v1/runs/{run_id}/approval", json={"choice": "once"}, headers=AUTH
@@ -870,7 +870,7 @@ async def test_expired_head_does_not_mislabel_a_resolution(adapter):
     adapter._run_approval_sessions[run_id] = "sess-x"
 
     async with TestClient(TestServer(_app(adapter))) as cli:
-        with patch("tools.approval.resolve_gateway_approval", return_value=1), \
+        with patch("approval.gate.resolve_gateway_approval", return_value=1), \
              patch.object(adapter, "_persist_approval_receipt"):
             resp = await cli.post(
                 f"/v1/runs/{run_id}/approval", json={"choice": "once"}, headers=AUTH

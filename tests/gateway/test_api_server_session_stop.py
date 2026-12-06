@@ -35,7 +35,7 @@ from gateway.config import PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_session
-from tools import approval as approval_mod
+from approval import gate as approval_mod
 
 
 AUTH = {"Authorization": "Bearer test-key"}
@@ -200,7 +200,9 @@ async def test_sessions_stream_run_is_stoppable_and_interrupts_the_agent(adapter
 
     frames = dict(_parse_sse(body))
     assert frames["assistant.completed"]["interrupted"] is True
-    assert frames["assistant.completed"]["partial"] is True
+    assert frames["assistant.completed"]["completed"] is False
+    assert frames["assistant.completed"]["partial"] is False
+    assert "run.cancelled" in frames and "run.completed" not in frames
 
 
 @pytest.mark.asyncio
@@ -362,7 +364,7 @@ async def test_stop_during_an_approval_wait_leaves_no_orphan(adapter, session_db
     def _do_interrupt(message=None):
         # interrupt() sets a per-thread flag on the agent's execution thread;
         # the approval wait polls is_interrupted() on that same thread.
-        from tools.interrupt import set_interrupt
+        from tools.context import set_interrupt
 
         set_interrupt(True, seen["thread_id"])
 
@@ -384,7 +386,7 @@ async def test_stop_during_an_approval_wait_leaves_no_orphan(adapter, session_db
     try:
         async with TestClient(TestServer(_app(adapter))) as cli:
             with patch.object(adapter, "_create_agent", return_value=agent), \
-                 patch("tools.approval._get_approval_timeout", return_value=120):
+                 patch("approval.context._get_approval_timeout", return_value=120):
                 resp = await _start_stream(cli, session_id, "install the unit file")
                 body_task = asyncio.ensure_future(resp.text())
 
@@ -403,7 +405,7 @@ async def test_stop_during_an_approval_wait_leaves_no_orphan(adapter, session_db
                 await asyncio.wait_for(body_task, timeout=10)
     finally:
         if "thread_id" in seen:
-            from tools.interrupt import set_interrupt
+            from tools.context import set_interrupt
 
             set_interrupt(False, seen["thread_id"])
 

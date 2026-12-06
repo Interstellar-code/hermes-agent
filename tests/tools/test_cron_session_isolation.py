@@ -23,7 +23,7 @@ code on either side writes that variable any more.
 
 import contextvars
 
-from tools.approval_context import _is_cron_approval_context
+from approval.context import _is_cron_approval_context
 from gateway.session_context import set_session_vars, clear_session_vars
 
 

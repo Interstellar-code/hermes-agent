@@ -38,11 +38,12 @@ import re
 import sys
 import time
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Optional
 
-import yaml
+import hermes_yaml as yaml
+from ruamel.yaml.error import YAMLError
 
 import hermes_cli.kanban_db as _kdb
 # connect() is NOT a real member of kanban_db — it is a PLUGIN-COMPAT pointer whose
@@ -202,7 +203,7 @@ def load_template(slug: str) -> dict:
         raise TemplateNotFound(f"template {slug!r} not readable: {exc}") from exc
     try:
         data = yaml.safe_load(raw)
-    except yaml.YAMLError as exc:
+    except YAMLError as exc:
         raise TemplateValidationError(f"template {slug!r} contains invalid YAML: {exc}") from exc
     return validate_template(data)
 
@@ -264,7 +265,7 @@ def save_template(slug: str, yaml_text: str) -> dict:
         )
     try:
         data = yaml.safe_load(yaml_text)
-    except yaml.YAMLError as exc:
+    except YAMLError as exc:
         raise TemplateValidationError(f"invalid YAML: {exc}") from exc
     if data is None:
         raise TemplateValidationError("template YAML is empty")
@@ -629,7 +630,7 @@ def _resolve_scheduled_at(value: Any, now_epoch: int) -> Optional[int]:
 
 def _new_instance_id() -> str:
     """Return a short unique instance id: ``YYYYMMDDHHmmss`` + 4 hex chars."""
-    ts = datetime.now(tz=timezone.utc).strftime("%Y%m%d%H%M%S")
+    ts = datetime.now(tz=UTC).strftime("%Y%m%d%H%M%S")
     import os as _os
     suffix = _os.urandom(2).hex()  # 4 hex chars
     return f"{ts}{suffix}"
@@ -718,7 +719,7 @@ def instantiate(
 
     # Builtins
     instance_id = _new_instance_id()
-    merged.setdefault("date", datetime.now(tz=timezone.utc).strftime("%Y-%m-%d"))
+    merged.setdefault("date", datetime.now(tz=UTC).strftime("%Y-%m-%d"))
     merged["instance_id"] = instance_id
 
     # Check required
@@ -838,7 +839,7 @@ def instantiate(
 
             # Detect idempotency deduplication: if a task with this key already
             # existed, create_task returns the existing id.
-            already_existed = conn.execute(
+            conn.execute(
                 "SELECT id FROM tasks WHERE idempotency_key = ? AND id != ? "
                 "AND status != 'archived'",
                 (idempotency_key, task_id),
@@ -1110,7 +1111,7 @@ def save_board_as_template(
         tmpl_dict["links"] = links_out
     tmpl_dict["on_instantiate"] = {"auto_dispatch": False}
 
-    yaml_text = yaml.dump(tmpl_dict, default_flow_style=False, allow_unicode=True, sort_keys=False)
+    yaml_text = yaml.safe_dump(tmpl_dict, default_flow_style=False, allow_unicode=True, sort_keys=False)
     return save_template(template_slug, yaml_text)
 
 
@@ -1189,7 +1190,7 @@ def sync_recurrence(slug: str, template: dict) -> None:
     if isinstance(on_inst, dict) and on_inst.get("variables"):
         variables = dict(on_inst["variables"])
     auto_dispatch: bool = bool(
-        (isinstance(on_inst, dict) and on_inst.get("auto_dispatch"))
+        isinstance(on_inst, dict) and on_inst.get("auto_dispatch")
     )
 
     try:
@@ -1285,7 +1286,7 @@ def _cmd_template_create(args: argparse.Namespace) -> int:
     if not slug:
         try:
             data = yaml.safe_load(yaml_text) or {}
-        except yaml.YAMLError as exc:
+        except YAMLError as exc:
             print(f"kanban template create: invalid YAML: {exc}", file=sys.stderr)
             return 1
         slug = data.get("slug")

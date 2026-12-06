@@ -49,7 +49,7 @@ async def test_run_approval_persists_receipt_and_emits_rich_payload(adapter, ses
     adapter._run_streams[run_id] = q
 
     async with TestClient(TestServer(app)) as cli:
-        with patch("tools.approval.resolve_gateway_approval", return_value=1) as mock_resolve:
+        with patch("approval.gate.resolve_gateway_approval", return_value=1) as mock_resolve:
             resp = await cli.post(f"/v1/runs/{run_id}/approval", json={"choice": "once"})
             assert resp.status == 200, await resp.text()
             payload = await resp.json()
@@ -110,7 +110,7 @@ async def test_run_approval_string_false_does_not_resolve_all_and_keeps_queue_or
     ]
 
     async with TestClient(TestServer(app)) as cli:
-        with patch("tools.approval.resolve_gateway_approval", return_value=1) as mock_resolve, \
+        with patch("approval.gate.resolve_gateway_approval", return_value=1) as mock_resolve, \
              patch.object(adapter, "_persist_approval_receipt") as mock_receipt:
             approval_resp = await cli.post(
                 f"/v1/runs/{run_id}/approval",

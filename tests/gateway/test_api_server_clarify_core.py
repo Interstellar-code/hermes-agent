@@ -66,7 +66,7 @@ async def test_capabilities_advertises_clarify_surface(adapter):
 
 @pytest.mark.asyncio
 async def test_session_clarify_endpoint_resolves_pending_clarify(adapter):
-    from tools.clarify_gateway import clear_session, register
+    from approval.clarify_gateway import clear_session, register
 
     session_id = "clarify-session"
     clarify_id = "clarify_1"

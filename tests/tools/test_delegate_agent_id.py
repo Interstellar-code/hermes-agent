@@ -10,12 +10,8 @@ import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
-from tools.delegate_tool import (
-    DELEGATE_TASK_SCHEMA,
-    _build_child_progress_callback,
-    _normalize_agent_id,
-    delegate_task,
-)
+from tools.delegate_task_tool import DELEGATE_TASK_SCHEMA
+from agent.subagents.spawn import _build_child_progress_callback, _normalize_agent_id, delegate_task
 
 
 def _make_mock_parent(depth=0):
@@ -95,7 +91,7 @@ class TestSchema(unittest.TestCase):
 
 
 class TestDelegateTaskAgentId(unittest.TestCase):
-    @patch("tools.delegate_tool._run_single_child")
+    @patch("agent.subagents.spawn._run_single_child")
     @patch("run_agent.AIAgent")
     def test_single_task_propagation_and_persistence(self, mock_agent_cls, mock_run):
         mock_agent_cls.side_effect = _make_child_stub
@@ -118,7 +114,7 @@ class TestDelegateTaskAgentId(unittest.TestCase):
             child._session_init_model_config["_delegate_from"], "parent-session-1"
         )
 
-    @patch("tools.delegate_tool._run_single_child")
+    @patch("agent.subagents.spawn._run_single_child")
     @patch("run_agent.AIAgent")
     def test_batch_mixed_agent_ids_stay_per_task(self, mock_agent_cls, mock_run):
         """Guards the loop-scope hazard: a mixed-agent_id batch must never
@@ -151,7 +147,7 @@ class TestDelegateTaskAgentId(unittest.TestCase):
         self.assertEqual(children[1]._session_init_model_config["_agent_id"], "trinity")
         self.assertEqual(children[2]._session_init_model_config["_agent_id"], "morpheus")
 
-    @patch("tools.delegate_tool._run_single_child")
+    @patch("agent.subagents.spawn._run_single_child")
     @patch("run_agent.AIAgent")
     def test_absent_agent_id_stays_anonymous(self, mock_agent_cls, mock_run):
         mock_agent_cls.side_effect = _make_child_stub
@@ -166,7 +162,7 @@ class TestDelegateTaskAgentId(unittest.TestCase):
         self.assertIsNone(child._agent_id)
         self.assertNotIn("_agent_id", child._session_init_model_config)
 
-    @patch("tools.delegate_tool._run_single_child")
+    @patch("agent.subagents.spawn._run_single_child")
     @patch("run_agent.AIAgent")
     def test_empty_agent_id_stays_anonymous(self, mock_agent_cls, mock_run):
         mock_agent_cls.side_effect = _make_child_stub

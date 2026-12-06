@@ -1,7 +1,7 @@
 """pre_tool_call dispatch exceptions must block (fail closed) on secondary paths."""
-import json
-import model_tools
 from agent.agent_runtime_helpers import _pre_tool_block_message
+from tools import calls as tool_calls
+from tools.context import CallIds
 
 
 def _boom(*a, **k):
@@ -10,8 +10,8 @@ def _boom(*a, **k):
 
 def test_pre_dispatch_guards_fail_closed(monkeypatch):
     monkeypatch.setattr("hermes_cli.plugins._dispatch_pre_tool_call_hooks", _boom)
-    ids = model_tools._CallIds("t", "s", "c", None, None)
-    _, blocked = model_tools._pre_dispatch_guards("terminal", {}, False, ids, [])
+    ids = CallIds("t", "s", "c", None, None)
+    _, blocked = tool_calls._pre_dispatch_guards("terminal", {}, False, ids, [])
     assert blocked is not None
     assert blocked[1] == "plugin_block" and "RuntimeError" in blocked[2]
 
@@ -19,8 +19,8 @@ def test_pre_dispatch_guards_fail_closed(monkeypatch):
 def test_handle_function_call_does_not_run_handler(monkeypatch):
     monkeypatch.setattr("hermes_cli.plugins._dispatch_pre_tool_call_hooks", _boom)
     called = []
-    monkeypatch.setattr(model_tools, "_execute_tool", lambda *a, **k: called.append(1) or "{}")
-    out = model_tools.handle_function_call("terminal", {"command": "true"})
+    monkeypatch.setattr(tool_calls, "_execute_tool", lambda *a, **k: called.append(1) or "{}")
+    out = tool_calls.handle_function_call("terminal", {"command": "true"})
     assert not called and "pre_tool_call dispatch raised" in out
 
 
