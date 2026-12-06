@@ -3479,6 +3479,18 @@ def systemd_install(
     if not force_unit_path and not unit_belongs_to_caller(unit_path, system, "overwrite", run_as_user):
         sys.exit(1)
 
+    # Get consent before preparing the replacement, but retire legacy units only
+    # after the replacement is viable. The target may change during the prompt.
+    retire_legacy = False
+    if has_legacy_hermes_units():
+        print()
+        print_legacy_unit_warning()
+        print()
+        retire_legacy = non_interactive or prompt_yes_no("Remove the legacy unit(s) before installing?", True)
+        if (not non_interactive and not force_unit_path
+                and not unit_belongs_to_caller(unit_path, system, "overwrite", run_as_user)):
+            sys.exit(1)
+
     # Adopt the installed unit's home unless the caller asked to repoint it.
     exists = unit_path.exists()
     if exists and not force_unit_path:
@@ -3496,24 +3508,18 @@ def systemd_install(
         # Launcher preparation may fail; do it before stopping a working legacy service.
         _prepare_service_launcher(system=system, run_as_user=expected_user)
 
-    # Offer to remove legacy units first: alongside the new unit they flap-fight for the bot token.
-    if has_legacy_hermes_units():
+    if retire_legacy:
+        _, remaining = remove_legacy_hermes_units(interactive=False)
         print()
-        print_legacy_unit_warning()
-        print()
-        if non_interactive or prompt_yes_no("Remove the legacy unit(s) before installing?", True):
-            _, remaining = remove_legacy_hermes_units(interactive=False)
-            print()
-            if remaining:
-                is_root = os.geteuid() == 0  # windows-footgun: ok — Linux systemd-only function
-                unremovable_sys = set() if is_root else {p for _, p, s in _find_legacy_hermes_units() if s}
-                if any(p not in unremovable_sys for p in remaining):
-                    print_error("Could not remove legacy unit(s); aborting install to avoid running two gateways.")
-                    sys.exit(1)
+        if remaining:
+            is_root = os.geteuid() == 0  # windows-footgun: ok — Linux systemd-only function
+            unremovable_sys = set() if is_root else {p for _, p, s in _find_legacy_hermes_units() if s}
+            if any(p not in unremovable_sys for p in remaining):
+                print_error("Could not remove legacy unit(s); aborting install to avoid running two gateways.")
+                sys.exit(1)
 
     scope_label = _service_scope_label(system)
     sudo, scope_flag, user_flag = _systemd_cli_bits(system)
-
 
     if existing:
         if not current:

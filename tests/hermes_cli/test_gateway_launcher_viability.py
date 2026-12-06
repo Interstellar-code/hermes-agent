@@ -79,6 +79,40 @@ def test_install_failure_preserves_working_legacy_service(
     assert "service definition updated" not in out and "installed and enabled" not in out
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_install_keeps_foreign_unit_created_during_legacy_prompt(
+        existing, tmp_path, monkeypatch):
+    unit = tmp_path / "hermes-gateway.service"
+    if existing:
+        unit.write_text("our unit", encoding="utf-8")
+    calls = []
+
+    def repoint_while_prompting(*args):
+        unit.write_text("another install's unit", encoding="utf-8")
+        return True
+
+    monkeypatch.setattr(gw, "get_systemd_unit_path", lambda system=False: unit)
+    monkeypatch.setattr(gateway_service_owner, "unit_belongs_to_caller",
+                        lambda path, *a, **k: not path.exists() or path.read_text() == "our unit")
+    monkeypatch.setattr(gw, "_sync_hermes_home_from_systemd_unit", lambda **kw: None)
+    monkeypatch.setattr(gw, "systemd_unit_is_current", lambda **kw: False)
+    monkeypatch.setattr(gw, "generate_systemd_unit", lambda **kw: NEW_UNIT)
+    monkeypatch.setattr(gw, "_refuse_systemd_replacement", lambda *a, **k: False)
+    monkeypatch.setattr(gw, "_prepare_service_launcher", lambda **kw: calls.append("publish"))
+    monkeypatch.setattr(gw, "has_legacy_hermes_units", lambda: True)
+    monkeypatch.setattr(gw, "print_legacy_unit_warning", lambda: None)
+    monkeypatch.setattr(gw, "prompt_yes_no", repoint_while_prompting)
+    monkeypatch.setattr(gw, "remove_legacy_hermes_units", lambda **kw: (calls.append("remove"), []))
+    monkeypatch.setattr(gw, "_run_systemctl", lambda *a, **kw: calls.append("systemctl"))
+    monkeypatch.setattr(gw, "_ensure_linger_enabled", lambda: None)
+    monkeypatch.setattr(gw, "print_systemd_scope_conflict_warning", lambda *a, **kw: None)
+    with pytest.raises(SystemExit) as exc:
+        gw.systemd_install()
+    assert exc.value.code == 1
+    assert unit.read_text(encoding="utf-8") == "another install's unit"
+    assert calls == []
+
+
 def test_boot_refresh_keeps_the_installed_unit_when_the_new_launcher_cannot_start(
         uncommitted_store_tree, tmp_path, monkeypatch, capsys):
     tree, published = uncommitted_store_tree
