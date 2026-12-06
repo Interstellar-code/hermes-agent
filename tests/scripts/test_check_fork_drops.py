@@ -2,9 +2,13 @@
 adopt+replay upgrade: a def added by a fork commit that no longer exists
 anywhere post-adopt (pass 1), and a distinctive log string dropped from
 inside a function that still exists (pass 2)."""
+import json
+import runpy
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "check_fork_drops.py"
 
@@ -13,6 +17,102 @@ ENV = {
     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
     "PATH": "/usr/bin:/bin:/usr/local/bin",
 }
+
+
+def _dispositions(base, before, after, findings):
+    return {"fork_base": base, "before": before, "after": after, "findings": findings}
+
+
+def test_scoped_dispositions_match_exact_source_kind_and_text(tmp_path):
+    apply = runpy.run_path(str(SCRIPT))["apply_dispositions"]
+    a, b = "a" * 40, "b" * 40
+    scope = ("c" * 40, "d" * 40, "e" * 40)
+    report = {
+        a: {"subject": "one", "symbols": ["same", "keep"],
+            "strings": ["same", " text # exact "]},
+        b: {"subject": "two", "symbols": ["same"], "strings": ["same"]},
+    }
+    entry = {"reason": "reviewed", "symbols": ["same"], "strings": [" text # exact "]}
+    doc = _dispositions(*scope, {a: entry})
+    path = tmp_path / "dispositions.json"
+    path.write_text(json.dumps(doc))
+    remaining, count = apply(path, report, *scope)
+    assert count == 2
+    assert remaining[a] == {"subject": "one", "symbols": ["keep"], "strings": ["same"]}
+    assert remaining[b] == report[b]
+    with pytest.raises(ValueError, match="scope"):
+        apply(path, report, *scope[:2], "f" * 40)
+    for invalid in (
+        {**entry, "strings": ["text # exact"]},
+        {**entry, "symbols": ["same", "same"]},
+        {**entry, "reason": " "},
+    ):
+        path.write_text(json.dumps(_dispositions(*scope, {a: invalid})))
+        with pytest.raises(ValueError):
+            apply(path, report, *scope)
+    path.write_text('{"fork_base": "x", "fork_base": "y"}')
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        apply(path, report, *scope)
+
+
+def test_dispositions_cli_resolves_refs_and_keeps_seams(tmp_path, monkeypatch, capsys):
+    main = runpy.run_path(str(SCRIPT))["main"]
+    g = main.__globals__
+    sha, base, before, after = (letter * 40 for letter in "abcd")
+    calls = []
+
+    def seams(ref):
+        calls.append(("seams", ref))
+        return [("x", "seam", "required")]
+
+    def drops(before_ref, after_ref, base_ref):
+        calls.append(("drops", before_ref, after_ref, base_ref))
+        return {sha: {"subject": "s", "symbols": ["lost"], "strings": []}}
+
+    def resolve(*args):
+        calls.append(("resolve", args[-1]))
+        return {"base^{commit}": base, "before^{commit}": before,
+                "after^{commit}": after}[args[-1]]
+
+    g.update(missing_seams=seams, ROOT=tmp_path, find_drops=drops, git=resolve)
+    path = tmp_path / "d.json"
+    path.write_text(json.dumps(_dispositions(base, before, after, {
+        sha: {"reason": "reviewed", "symbols": ["lost"], "strings": []}
+    })))
+    monkeypatch.setattr(sys, "argv", ["scanner", "--repo", str(tmp_path), "--before", "before",
+                                     "--fork-base", "base", "--after", "after",
+                                     "--dispositions", str(path), "--json"])
+    assert main() == 1
+    assert calls == [
+        ("resolve", "base^{commit}"), ("resolve", "before^{commit}"),
+        ("resolve", "after^{commit}"), ("seams", after),
+        ("drops", before, after, base),
+    ]
+    assert json.loads(capsys.readouterr().out) == {
+        "drops": {}, "applied_dispositions": 1, "missing_seams": [["x", "seam", "required"]],
+    }
+
+
+def test_dispositions_cli_applies_after_allowlist(tmp_path):
+    repo, base, before, after = _make_repo(tmp_path)
+    allowlist = tmp_path / "allowlist"
+    allowlist.write_text("lost_feature\n")
+    path = tmp_path / "d.json"
+    entry = {"reason": "reviewed", "symbols": [], "strings": [
+        "distinctive lost feature message across the upgrade"
+    ]}
+    path.write_text(json.dumps(_dispositions(base, before, after, {before: entry})))
+    args = [sys.executable, str(SCRIPT), "--repo", str(repo), "--before", before[:12],
+            "--after", after[:12], "--fork-base", base[:12], "--allowlist", str(allowlist),
+            "--dispositions", str(path), "--json"]
+    result = subprocess.run(args, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"drops": {}, "missing_seams": [], "applied_dispositions": 1}
+    entry["symbols"] = ["lost_feature"]
+    path.write_text(json.dumps(_dispositions(base, before, after, {before: entry})))
+    result = subprocess.run(args, capture_output=True, text=True, check=False)
+    assert result.returncode == 2
+    assert "stale" in result.stderr
 
 
 def _git(repo, *args):
