@@ -2502,12 +2502,8 @@ def _legacy_unit_search_paths() -> list[tuple[bool, Path]]:
 
 def _find_legacy_hermes_units() -> list[tuple[str, Path, bool]]:
     """``[(unit_name, unit_path, is_system)]`` for legacy gateway units (e.g. ``hermes.service``), which
-    fight the current unit for the bot token (SIGTERM flap loop). Explicit name allowlist + ExecStart
-    marker check so profile/third-party units never match; no mutation.
-
-    Detects unit files installed by older Hermes versions that used a different service name (e.g. When both
-    a legacy unit and the current ``hermes-gateway.service`` are active, they fight over the same bot token
-    — the PR #5646 signal-recovery change turns this into a 30-second SIGTERM flap loop.
+    fight the current unit for the bot token (PR #5646 SIGTERM flap loop). Explicit name allowlist +
+    ExecStart marker check so profile/third-party units never match; no mutation.
     """
     results: list[tuple[str, Path, bool]] = []
     for is_system, base in _legacy_unit_search_paths():
@@ -2550,17 +2546,13 @@ def remove_legacy_hermes_units(interactive: bool = True, dry_run: bool = False) 
     if not legacy:
         print("No legacy Hermes gateway units found.")
         return 0, []
-
-    print()
-    print("Legacy Hermes gateway unit(s) found:")
+    print("\nLegacy Hermes gateway unit(s) found:")
     for name, path, is_system in legacy:
         print(f"  {path}  ({_service_scope_label(is_system)} scope)")
     print()
-
     if dry_run:
         print("(dry-run — nothing removed)")
         return 0, [p for _, p, _ in legacy]
-
     if interactive and not prompt_yes_no("Remove these legacy units?", True):
         print("Skipped. Run again with: hermes gateway migrate-legacy")
         return 0, [p for _, p, _ in legacy]
@@ -2571,24 +2563,28 @@ def remove_legacy_hermes_units(interactive: bool = True, dry_run: bool = False) 
     def _remove_units(units: list[tuple[str, Path]], *, system: bool) -> None:
         nonlocal removed
         for name, path in units:
+            stopped = False
             try:
-                _run_systemctl(["stop", name], system=system, check=False, timeout=90)
-                _run_systemctl(["disable", name], system=system, check=False, timeout=30)
+                for action, timeout in (("stop", 90), ("disable", 30)):
+                    result = _run_systemctl([action, name], system=system, check=False, timeout=timeout)
+                    if result.returncode:
+                        raise RuntimeError(f"systemctl {action} {name} exited with status {result.returncode}")
+                    stopped = True
                 path.unlink(missing_ok=True)
                 print(f"  ✓ Removed {path}")
                 removed += 1
-            except (OSError, RuntimeError) as e:
+            except (OSError, RuntimeError, subprocess.SubprocessError) as e:
                 print(f"  ⚠ Could not remove {path}: {e}")
                 remaining.append(path)
-        with contextlib.suppress(RuntimeError):
+                if stopped:  # the failure came after the stop: say how to bring the gateway back
+                    print(f"    It was stopped; if no other gateway runs, start it again with: systemctl {'' if system else '--user '}start {name}")
+        with contextlib.suppress(RuntimeError, subprocess.SubprocessError):
             _run_systemctl(["daemon-reload"], system=system, check=False, timeout=30)
 
     user_units = [(n, p) for n, p, is_sys in legacy if not is_sys]
     system_units = [(n, p) for n, p, is_sys in legacy if is_sys]
     if user_units:
         _remove_units(user_units, system=False)
-
-    # System-scope removal (needs root)
     if system_units:
         if os.geteuid() != 0:  # windows-footgun: ok — Linux systemd removal path, guarded by `if system == "Linux"` / systemd-only branch
             print()
@@ -2597,13 +2593,11 @@ def remove_legacy_hermes_units(interactive: bool = True, dry_run: bool = False) 
             remaining.extend(path for _, path in system_units)
         else:
             _remove_units(system_units, system=True)
-
     print()
     if remaining:
         print_warning(f"{len(remaining)} legacy unit(s) still present — see messages above.")
     else:
         print_success(f"Removed {removed} legacy unit(s).")
-
     return removed, remaining
 
 
@@ -3076,15 +3070,10 @@ def _systemd_command(argv: list[str]) -> str:
 def _prepare_service_launcher(*, system: bool = False, run_as_user: str | None = None) -> None:
     """Publish the source command before a service definition references it."""
     from hermes_cli._launchers import ENTRY_POINTS, ensure_install_launchers, publishes_service_launcher
+    from hermes_cli.gateway_launcher_viability import service_launcher_scope
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
 
-    root, home = PROJECT_ROOT, get_hermes_home()
-    owner = None
-    if system:
-        username, _group, home_dir, uid = _system_service_identity(run_as_user)
-        root = Path(_remap_path_for_user(str(root), home_dir))
-        home = Path(_hermes_home_for_target_user(home_dir))
-        owner = (uid, username)
+    root, home, owner = service_launcher_scope(system=system, run_as_user=run_as_user)
     token = set_hermes_home_override(home)
     try:
         # Publication gate: ask what stage_launcher will bind, so an inherited
@@ -3267,6 +3256,31 @@ def _retire_hermes_replace_dropin(system: bool = False) -> bool:
     return True
 
 
+def _retire_systemd_replace_dropin_and_reload(system: bool) -> bool:
+    if not _retire_hermes_replace_dropin(system=system):
+        return False
+    _run_systemctl(["daemon-reload"], system=system, check=True, timeout=30)
+    print(f"↻ Removed the stale Hermes --replace drop-in from the gateway {_service_scope_label(system)} service")
+    return True
+
+
+def _refuse_systemd_replacement(
+    new_unit: str, system: bool, run_as_user: str | None, *, rewrite: bool,
+) -> bool:
+    # Never bake a pytest home into a real user unit during refresh.
+    if rewrite and not system and any(m in new_unit for m in ("/pytest-of-", '/hermes_test"', "/hermes_test/")):
+        return True
+    return gateway_service_owner.refuse_service_write(
+        new_unit, "systemd unit", system=system, run_as_user=run_as_user,
+    )
+
+
+def _write_refreshed_systemd_unit(unit_path: Path, new_unit: str, system: bool) -> None:
+    unit_path.write_text(new_unit, encoding="utf-8")
+    _run_systemctl(["daemon-reload"], system=system, check=True, timeout=30)
+    print(f"↻ Updated gateway {_service_scope_label(system)} service definition to match the current Hermes install")
+
+
 def refresh_systemd_unit_if_needed(system: bool = False) -> bool:
     """Rewrite the installed systemd unit when the generated definition has changed."""
     unit_path = get_systemd_unit_path(system=system)
@@ -3280,30 +3294,18 @@ def refresh_systemd_unit_if_needed(system: bool = False) -> bool:
         return False
     # systemd_unit_is_current is the HERMES_HOME-sync chokepoint; its env mutation persists for the regenerate below.
     current = systemd_unit_is_current(system=system)
-    if _retire_hermes_replace_dropin(system=system):
-        _run_systemctl(["daemon-reload"], system=system, check=True, timeout=30)
-        print(f"↻ Removed the stale Hermes --replace drop-in from the gateway {_service_scope_label(system)} service")
-        if current:
-            return True
-    elif current:
-        return False
+    if current:
+        return _retire_systemd_replace_dropin_and_reload(system)
+    _retire_systemd_replace_dropin_and_reload(system)
 
     expected_user = _read_systemd_user_from_unit(unit_path) if system else None
     new_unit = generate_systemd_unit(system=system, run_as_user=expected_user)
 
-    # Test safety belt: the user unit path is under Path.home(), which conftest does NOT sandbox, and a
-    # pytest-tmp HERMES_HOME baked into the developer's real unit breaks their gateway on next reboot.
-    if not system and any(m in new_unit for m in ("/pytest-of-", '/hermes_test"', "/hermes_test/")):
-        return False
-
-    # Structural variant: refuse ANY temp-dir HERMES_HOME (manual E2E homes lack the pytest markers).
-    if gateway_service_owner.refuse_temp_home_service_write(new_unit, "systemd unit"):
+    if _refuse_systemd_replacement(new_unit, system, expected_user, rewrite=True):
         return False
 
     _prepare_service_launcher(system=system, run_as_user=expected_user)
-    unit_path.write_text(new_unit, encoding="utf-8")
-    _run_systemctl(["daemon-reload"], system=system, check=True, timeout=30)
-    print(f"↻ Updated gateway {_service_scope_label(system)} service definition to match the current Hermes install")
+    _write_refreshed_systemd_unit(unit_path, new_unit, system)
     return True
 
 
@@ -3477,27 +3479,54 @@ def systemd_install(
     if not force_unit_path and not unit_belongs_to_caller(unit_path, system, "overwrite", run_as_user):
         sys.exit(1)
 
-    # Offer to remove legacy units first: alongside the new unit they flap-fight for the bot token.
+    # Get consent before preparing the replacement, but retire legacy units only
+    # after the replacement is viable. The target may change during the prompt.
+    retire_legacy = False
     if has_legacy_hermes_units():
         print()
         print_legacy_unit_warning()
         print()
-        if non_interactive or prompt_yes_no("Remove the legacy unit(s) before installing?", True):
-            remove_legacy_hermes_units(interactive=False)
-            print()
+        retire_legacy = non_interactive or prompt_yes_no("Remove the legacy unit(s) before installing?", True)
+        if (not non_interactive and not force_unit_path
+                and not unit_belongs_to_caller(unit_path, system, "overwrite", run_as_user)):
+            sys.exit(1)
+
+    # Adopt the installed unit's home unless the caller asked to repoint it.
+    exists = unit_path.exists()
+    if exists and not force_unit_path:
+        _sync_hermes_home_from_systemd_unit(system=system)
+    existing = exists and not (force or force_unit_path)
+    current = existing and systemd_unit_is_current(system=system)
+    new_unit = None
+    if not current:
+        if existing and not unit_belongs_to_caller(unit_path, system, "rewrite"):
+            sys.exit(1)
+        expected_user = (_read_systemd_user_from_unit(unit_path) if system else None) if existing else run_as_user
+        new_unit = generate_systemd_unit(system=system, run_as_user=expected_user)
+        if _refuse_systemd_replacement(new_unit, system, expected_user, rewrite=existing):
+            sys.exit(1)
+        # Launcher preparation may fail; do it before stopping a working legacy service.
+        _prepare_service_launcher(system=system, run_as_user=expected_user)
+
+    if retire_legacy:
+        _, remaining = remove_legacy_hermes_units(interactive=False)
+        print()
+        if remaining:
+            is_root = os.geteuid() == 0  # windows-footgun: ok — Linux systemd-only function
+            unremovable_sys = set() if is_root else {p for _, p, s in _find_legacy_hermes_units() if s}
+            if any(p not in unremovable_sys for p in remaining):
+                print_error("Could not remove legacy unit(s); aborting install to avoid running two gateways.")
+                sys.exit(1)
 
     scope_label = _service_scope_label(system)
     sudo, scope_flag, user_flag = _systemd_cli_bits(system)
 
-    # Existing system units already pin HERMES_HOME; adopt it before any regenerate. A repoint keeps the
-    # caller's home (adopting the old one would regenerate the unit unchanged).
-    if unit_path.exists() and not force_unit_path:
-        _sync_hermes_home_from_systemd_unit(system=system)
-
-    if unit_path.exists() and not (force or force_unit_path):
-        if not systemd_unit_is_current(system=system):
+    if existing:
+        if not current:
+            assert new_unit is not None
             print(f"↻ Repairing outdated {scope_label} systemd service at: {unit_path}")
-            refresh_systemd_unit_if_needed(system=system)
+            _retire_systemd_replace_dropin_and_reload(system)
+            _write_refreshed_systemd_unit(unit_path, new_unit, system)
             if enable_on_startup:
                 _run_systemctl(["enable", get_service_name()], system=system, check=True, timeout=30)
             print(f"✓ {scope_label.capitalize()} service definition updated")
@@ -3523,11 +3552,8 @@ def systemd_install(
         return
 
     unit_path.parent.mkdir(parents=True, exist_ok=True)
-    new_unit = generate_systemd_unit(system=system, run_as_user=run_as_user)
-    if gateway_service_owner.refuse_temp_home_service_write(new_unit, "systemd unit"):
-        return
+    assert new_unit is not None
     print(f"Installing {scope_label} systemd service to: {unit_path}")
-    _prepare_service_launcher(system=system, run_as_user=run_as_user)
     unit_path.write_text(new_unit, encoding="utf-8")
 
     _run_systemctl(["daemon-reload"], system=system, check=True, timeout=30)
@@ -4675,7 +4701,7 @@ def _print_info_lines(*lines: str) -> None:
 
 
 
-# WhatsApp/DingTalk/WeCom/Feishu setup flows live in their plugins' adapter.py::interactive_setup.
+# WhatsApp/Feishu setup flows live in their plugins' adapter.py::interactive_setup.
 
 
 def _running_under_s6() -> bool:
@@ -4936,7 +4962,7 @@ def _stop_installed_service(system: bool) -> bool:
 
 def _refuse_from_inside_gateway(verb: str, reason: str) -> None:
     """Refuse self-targeting stop/restart/uninstall from inside the gateway process (#92560)."""
-    from tools.process_registry import _is_supervised_gateway_process
+    from gateway.systemd_scope import _is_supervised_gateway_process
     if _is_supervised_gateway_process():
         print_error(
             f"Refusing to {verb} the gateway from inside the gateway process.\n"

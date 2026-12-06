@@ -30,6 +30,11 @@ Intentional drops go in scripts/fork_drops_allowlist.txt (`name  # reason`,
 one per line). Anything left unclassified is reported but NOT allowlisted --
 treat it as a possible real drop.
 
+Optional --dispositions JSON records reviewed drops by exact source SHA and
+finding kind, scoped to the resolved fork-base, before and after commits.
+Each source entry requires a reason and symbols/strings arrays. Entries must
+match findings remaining after the legacy allowlist; stale entries are errors.
+
 Run: python scripts/check_fork_drops.py --before <pre-adopt-ref> --fork-base <merge-base> [--after HEAD]
      python scripts/check_fork_drops.py --seams-only [--after HEAD|WORKTREE]   # pass 3 only
 Exit 1 if any unexplained drop or missing seam remains, 0 otherwise.
@@ -409,6 +414,56 @@ def load_allowlist(path: Path) -> set[str]:
     return allowed
 
 
+def apply_dispositions(path: Path, report: dict, fork_base: str, before: str,
+                       after: str) -> tuple[dict, int]:
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate JSON key: {key}")
+            result[key] = value
+        return result
+
+    doc = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    if not isinstance(doc, dict) or set(doc) != {"fork_base", "before", "after", "findings"}:
+        raise ValueError("invalid dispositions shape")
+    if (doc["fork_base"], doc["before"], doc["after"]) != (fork_base, before, after):
+        raise ValueError("dispositions scope does not match resolved commits")
+    findings = doc["findings"]
+    if not isinstance(findings, dict):
+        raise ValueError("dispositions findings must be an object")
+    count = 0
+    for sha, entry in findings.items():
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise ValueError(f"invalid source SHA: {sha}")
+        if not isinstance(entry, dict) or set(entry) != {"reason", "symbols", "strings"}:
+            raise ValueError(f"invalid disposition for {sha}")
+        if not isinstance(entry["reason"], str) or not entry["reason"].strip():
+            raise ValueError(f"missing disposition reason for {sha}")
+        for kind in ("symbols", "strings"):
+            values = entry[kind]
+            if (not isinstance(values, list)
+                    or any(not isinstance(value, str) or not value for value in values)
+                    or len(values) != len(set(values))):
+                raise ValueError(f"invalid or duplicate {kind} for {sha}")
+            available = set(report.get(sha, {}).get(kind, []))
+            if set(values) - available:
+                raise ValueError(f"stale {kind} disposition for {sha}")
+            count += len(values)
+        if not entry["symbols"] and not entry["strings"]:
+            raise ValueError(f"empty disposition for {sha}")
+    remaining = {}
+    for sha, data in report.items():
+        entry = findings.get(sha, {})
+        excluded_symbols = set(entry.get("symbols", []))
+        excluded_strings = set(entry.get("strings", []))
+        symbols = [s for s in data["symbols"] if s not in excluded_symbols]
+        strings = [s for s in data["strings"] if s not in excluded_strings]
+        if symbols or strings:
+            remaining[sha] = {"subject": data["subject"], "symbols": symbols, "strings": strings}
+    return remaining, count
+
+
 def find_drops(before: str, after: str, fork_base: str) -> dict[str, dict]:
     before = git("rev-parse", "--verify", f"{before}^{{commit}}").strip()
     after = git("rev-parse", "--verify", f"{after}^{{commit}}").strip()
@@ -447,6 +502,7 @@ def main() -> int:
     ap.add_argument("--fork-base", help="merge-base with upstream (required unless --seams-only)")
     ap.add_argument("--seams-only", action="store_true", help="only run pass 3 (pinned seams)")
     ap.add_argument("--allowlist", type=Path, default=DEFAULT_ALLOWLIST)
+    ap.add_argument("--dispositions", type=Path, help="reviewed, commit-scoped JSON dispositions")
     ap.add_argument("--repo", type=Path, default=ROOT, help="repo to inspect (default: this repo)")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
@@ -455,9 +511,20 @@ def main() -> int:
         ap.error("--before and --fork-base are required unless --seams-only")
     if not args.seams_only and args.after == "WORKTREE":
         ap.error("--after WORKTREE is only valid with --seams-only (passes 1-2 need a git ref)")
+    if args.seams_only and args.dispositions:
+        ap.error("--dispositions cannot be used with --seams-only")
 
     global REPO
     REPO = args.repo
+
+    if args.dispositions:
+        try:
+            args.fork_base, args.before, args.after = (
+                git("rev-parse", "--verify", f"{ref}^{{commit}}").strip()
+                for ref in (args.fork_base, args.before, args.after)
+            )
+        except RuntimeError as exc:
+            ap.error(f"invalid dispositions scope: {exc}")
 
     # SEAMS name paths in THIS repo; a throwaway --repo (tests) has none of them.
     seams = missing_seams(args.after) if REPO.resolve() == ROOT else []
@@ -475,9 +542,22 @@ def main() -> int:
         strs = [s for s in data["strings"] if s not in allowed]
         if syms or strs:
             unexplained[sha] = {"subject": data["subject"], "symbols": syms, "strings": strs}
+    applied = None
+    if args.dispositions:
+        try:
+            unexplained, applied = apply_dispositions(
+                args.dispositions, unexplained, args.fork_base, args.before, args.after
+            )
+        except (OSError, ValueError) as exc:
+            ap.error(f"invalid dispositions: {exc}")
     if args.json:
-        print(json.dumps({"drops": unexplained, "missing_seams": seams}, indent=2))
+        result = {"drops": unexplained, "missing_seams": seams}
+        if applied is not None:
+            result["applied_dispositions"] = applied
+        print(json.dumps(result, indent=2))
     else:
+        if applied is not None:
+            print(f"Applied dispositions: {applied}")
         for path, text, why in seams:
             print(f"missing seam: {path}: {text!r}  ({why})")
         if not unexplained:

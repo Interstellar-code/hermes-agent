@@ -53,7 +53,7 @@ async def test_capabilities_advertises_interaction_respond(adapter):
 
 @pytest.mark.asyncio
 async def test_session_clarify_endpoint_statuses_events_and_persists_receipt(adapter, session_db):
-    from tools.clarify_gateway import clear_session, register
+    from approval.clarify_gateway import clear_session, register
 
     session_id = seed_session(session_db, "clarify-session", "api_server")
     app = _app(adapter)
@@ -134,7 +134,7 @@ async def test_session_clarify_endpoint_statuses_events_and_persists_receipt(ada
 
 @pytest.mark.asyncio
 async def test_session_interaction_respond_endpoint_resolves_clarify(adapter, session_db):
-    from tools.clarify_gateway import clear_session, register
+    from approval.clarify_gateway import clear_session, register
 
     session_id = seed_session(session_db, "interaction-session", "api_server")
     interaction_id = "interaction_1"

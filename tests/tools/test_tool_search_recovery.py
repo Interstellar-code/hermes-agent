@@ -1,8 +1,8 @@
 """Tests for tool_search absolute activation floor + deferred-tool call recovery."""
 import pytest
 
-from tools import tool_search as ts
-from tools.tool_search import ToolSearchConfig, should_activate
+from tools import deferral as ts
+from tools.deferral import ToolSearchConfig, should_activate
 from agent import tool_executor as te
 
 _BASE = dict(enabled="auto", threshold_pct=10.0,
@@ -69,8 +69,8 @@ def test_recovery_message_carries_schema_and_tool_call_hint(monkeypatch):
     monkeypatch.setattr(
         te, "_tool_search_scoped_names",
         lambda a: frozenset({"mcp_gh_create_issue"}))
-    import model_tools
-    monkeypatch.setattr(model_tools, "get_tool_definitions",
+    from tools import schemas as tool_schemas
+    monkeypatch.setattr(tool_schemas, "get_tool_definitions",
                         lambda **kw: [_TOOL_DEF])
     monkeypatch.setattr(ts, "is_deferrable_tool_name", lambda n, d=None: True)
 
@@ -110,9 +110,9 @@ def test_recovery_resolves_tools_in_both_defer_list_and_core_set(monkeypatch):
     name = both[0]
 
     monkeypatch.setattr(te, "_tool_search_scoped_names", lambda a: frozenset({name}))
-    import model_tools
+    from tools import schemas as tool_schemas
     monkeypatch.setattr(
-        model_tools, "get_tool_definitions",
+        tool_schemas, "get_tool_definitions",
         lambda **kw: [{"type": "function", "function": {
             "name": name, "description": "d",
             "parameters": {"type": "object", "properties": {}}}}])

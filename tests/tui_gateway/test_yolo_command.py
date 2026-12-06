@@ -2,7 +2,7 @@
 
 #219: /yolo previously had no live-output entry, so slash.exec fell through
 to session["slash_worker"] -- a separate subprocess that toggled
-tools.approval._session_yolo in ITS OWN process (module-level, unpersisted)
+approval.gate._session_yolo in ITS OWN process (module-level, unpersisted)
 then exited. The banner reported the safety-bypass change, but the live
 agent's enforcement -- running in the serving process -- never saw it.
 _live_yolo_toggle in methods_slash.py fixes this by answering /yolo
@@ -35,7 +35,7 @@ def server(monkeypatch):
 
 @pytest.fixture()
 def session(server):
-    from tools.approval import disable_session_yolo
+    from approval.gate import disable_session_yolo
 
     sid = "sid-test"
     session_key = "tui-yolo-session-1"
@@ -60,7 +60,7 @@ def test_slash_exec_yolo_toggles_in_process(server, session):
     enforcing tool approvals. Proof: the toggle is visible via
     is_session_yolo_enabled() immediately after the call, in this process,
     and no slash_worker was ever constructed."""
-    from tools.approval import is_session_yolo_enabled
+    from approval.gate import is_session_yolo_enabled
 
     sid, session_key, s = session
     assert s.get("slash_worker") is None

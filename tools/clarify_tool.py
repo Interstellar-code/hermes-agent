@@ -3,7 +3,7 @@ Schema, validation and a thin dispatcher; the UI lives in a platform-provided
 callback (cli.py, gateway/run.py, tui_gateway)."""
 
 import json
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, Optional
 
 MAX_CHOICES = 4  # the UI always appends an "Other (type your answer)" row
 MAX_QUESTIONS = 5  # independent questions per call
@@ -31,7 +31,7 @@ def _flatten_choice(c) -> str:
     return "" if c is None else str(c).strip()
 
 
-def mark_recommended(choices: List[str]) -> List[str]:
+def mark_recommended(choices: list[str]) -> list[str]:
     """Suffix the first choice (schema says best-first) with RECOMMENDED_LABEL; idempotent,
     and a lone choice is left untouched (nothing to prefer it over)."""
     first = str(choices[0]).strip() if choices else ""
@@ -137,7 +137,7 @@ def clarify_tool(questions, callback: Optional[Callable] = None) -> str:
     if callback is None:
         return tool_error(_UNAVAILABLE)
     from agent.redact import redact_approval_display
-    from tools.human_input_hooks import human_input_request
+    from approval.human_input_hooks import human_input_request
 
     def prose(texts):
         if not texts:
@@ -177,11 +177,11 @@ CLARIFY_SCHEMA = {
     "description": (
         "Ask the user one or more questions when you need a decision or feedback. "
         "Pass every question "
-        f"in `questions` (1-{MAX_QUESTIONS} entries) — a single question is a "
+        "in `questions` — a single question is a "
         "one-entry array, and several INDEPENDENT questions belong in ONE "
         "call (one form beats a chain of clarify calls; if one answer would "
         "change another question, ask separately). Per question: "
-        f"single-select (up to {MAX_CHOICES} choices — put your recommended "
+        "single-select (put your recommended "
         "option FIRST, the UI marks it '(Recommended)' and auto-appends an "
         "'Other' free-text row), multi-select (multi_select=true), or "
         "open-ended (omit choices). Options go ONLY in `choices`, never "

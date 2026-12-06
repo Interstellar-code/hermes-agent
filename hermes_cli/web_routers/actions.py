@@ -680,7 +680,7 @@ async def get_delegation_transcript(
     n_lines = min(max(lines, 1), 2000)
 
     def _run():
-        from tools.delegation_live_log import live_transcript_root
+        from agent.subagents.live_log import live_transcript_root
 
         with _profile_scope(profile):
             root = live_transcript_root() / delegation_id

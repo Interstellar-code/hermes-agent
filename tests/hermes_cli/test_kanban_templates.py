@@ -279,8 +279,8 @@ class TestSubstitute:
         assert result == "Hello {{unknown}}"
 
     def test_builtin_date_substituted(self):
-        from datetime import datetime, timezone
-        today = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d")
+        from datetime import UTC, datetime
+        today = datetime.now(tz=UTC).strftime("%Y-%m-%d")
         result = kt.substitute("Date: {{date}}", {"date": today})
         assert result == f"Date: {today}"
 
@@ -314,7 +314,7 @@ class TestInstantiate:
     def test_tasks_carry_workflow_template_id(self, template_home):
         kt.save_template("linked", _YAML_WITH_LINKS)
         result = kt.instantiate("linked", board_slug="test-board")
-        slug = result["slug"] if "slug" in result else "linked"
+        _slug = result["slug"] if "slug" in result else "linked"
         instance_id = result["instance_id"]
         expected_wtid = f"linked@{instance_id}"
 
@@ -455,7 +455,7 @@ tasks:
 
 class TestSaveBoardAsTemplate:
     def _create_board_with_tasks(self, board="src-board"):
-        kb.init_db(board=board)
+        kb.create_board(board)
         conn = _kdb_connect.connect(board=board)
         t1 = kb.create_task(conn, title="Setup server", board=board)
         t2 = kb.create_task(conn, title="Deploy app", board=board)
@@ -467,7 +467,7 @@ class TestSaveBoardAsTemplate:
         self._create_board_with_tasks()
         # Mark a task as done to verify status reset
         conn = _kdb_connect.connect(board="src-board")
-        kb.complete_task(conn, kb.list_tasks(conn)[0].id)
+        kb.complete_task(conn, kb.list_tasks(conn)[0].id, result="Completed setup")
         conn.close()
 
         result = kt.save_board_as_template(
@@ -649,7 +649,7 @@ links:
     # Test 4 — Full save→instantiate round-trip with links
     def test_save_instantiate_roundtrip_links(self, template_home):
         # Build a 3-task chain on a source board via kanban_db
-        kb.init_db(board="src-chain")
+        kb.create_board("src-chain")
         conn = _kdb_connect.connect(board="src-chain")
         t1 = kb.create_task(conn, title="Alpha", board="src-chain")
         t2 = kb.create_task(conn, title="Beta", board="src-chain")
@@ -677,7 +677,7 @@ class TestResetStatusClamp:
 
     def _create_board_with_ready_task(self, board: str = "clamp-board") -> str:
         """Create a board with one ready task; return its id."""
-        kb.init_db(board=board)
+        kb.create_board(board)
         conn = _kdb_connect.connect(board=board)
         task_id = kb.create_task(conn, title="Ready Task", board=board)
         conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (task_id,))
@@ -711,9 +711,9 @@ class TestFieldRoundTrip:
     """Test 6 — max_runtime_seconds + goal_max_turns survive save→instantiate."""
 
     def test_fields_survive_roundtrip(self, template_home):
-        kb.init_db(board="fields-src")
+        kb.create_board("fields-src")
         conn = _kdb_connect.connect(board="fields-src")
-        task_id = kb.create_task(
+        kb.create_task(
             conn,
             title="Timed Task",
             board="fields-src",
@@ -730,7 +730,7 @@ class TestFieldRoundTrip:
 
         # instantiate must write both columns into the new board
         result = kt.instantiate("fields-snap", board_slug="fields-dest")
-        new_task_id = list(result["task_ids"].values())[0]
+        new_task_id = next(iter(result["task_ids"].values()))
 
         conn2 = _kdb_connect.connect(board="fields-dest")
         row = conn2.execute(
@@ -876,6 +876,7 @@ class TestScheduledAt:
         assert self._sched_of("plain-board") == [None]
 
     def test_save_board_as_template_omits_scheduled_at(self, template_home):
+        kb.create_board("src-board")
         conn = _kdb_connect.connect(board="src-board")
         kb.create_task(
             conn,

@@ -48,7 +48,7 @@ def _build(provider, provider_name="recording", **agent_kwargs):
     ("platform", "expected"),
     [
         ("cron", "cron"),          # cron/scheduler.py _construct_cron_agent
-        ("subagent", "subagent"),  # tools/delegate_tool.py child AIAgent
+        ("subagent", "subagent"),  # agent/subagents/spawn.py child AIAgent
         ("cli", "primary"),
         ("telegram", "primary"),
         (None, "primary"),
@@ -93,7 +93,7 @@ def test_delegate_child_is_subagent_without_provider():
     from unittest.mock import MagicMock
 
     from tests.tools.test_delegate import _make_mock_parent
-    from tools.delegate_tool import _build_child_agent
+    from agent.subagents.spawn import _build_child_agent
 
     with patch("run_agent.AIAgent") as MockAgent:
         MockAgent.return_value = MagicMock()

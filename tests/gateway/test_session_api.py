@@ -401,7 +401,7 @@ async def test_run_agent_binds_api_session_context_for_tool_env(adapter, monkeyp
 
         def run_conversation(self, user_message, conversation_history, task_id):
             from gateway.session_context import get_session_env
-            from tools.environments.local import _make_run_env
+            from terminal_backends.local import _make_run_env
 
             observed["task_id"] = task_id
             observed["context_session_id"] = get_session_env("HERMES_SESSION_ID")
@@ -832,7 +832,7 @@ def _patch_api_server_runtime(monkeypatch):
         staticmethod(lambda: None),
     )
     monkeypatch.setattr("gateway.run._current_max_iterations", lambda: 90)
-    monkeypatch.setattr("hermes_cli.tools_config._get_platform_tools", lambda *_: set())
+    monkeypatch.setattr("tools.toolsets._get_platform_tools", lambda *_: set())
     monkeypatch.setattr(
         "gateway.run._resolve_runtime_agent_kwargs_for_provider",
         lambda provider, target_model=None: {
@@ -1510,7 +1510,7 @@ async def test_session_chat_survives_a_raising_goal_manager(adapter, session_db)
 @pytest.mark.asyncio
 async def test_session_chat_stream_runs_goal_continuation_as_a_distinct_turn(adapter, session_db):
     session_id = seed_session(session_db, "goal-stream", "api_server")
-    stub, calls = _goal_manager_stub([
+    stub, _calls = _goal_manager_stub([
         {
             "status": "active",
             "should_continue": True,
@@ -1876,7 +1876,7 @@ async def test_chat_completions_never_emits_usage_update(adapter):
 
 @pytest.mark.asyncio
 async def test_session_yolo_toggles_state_in_this_process(auth_adapter, session_db):
-    """POST/GET /api/sessions/{id}/yolo drive tools.approval in THIS process.
+    """POST/GET /api/sessions/{id}/yolo drive approval.gate in THIS process.
 
     ``_session_yolo`` is a module-level set with no IPC, and agents serving
     this transport are built here — so this is the only place a bypass toggle
@@ -1884,7 +1884,7 @@ async def test_session_yolo_toggles_state_in_this_process(auth_adapter, session_
     (or, before that, the slash worker) flips a different copy of the set and
     reports a change the enforcing agent never sees (#219).
     """
-    from tools.approval import disable_session_yolo, is_session_yolo_enabled
+    from approval.gate import disable_session_yolo, is_session_yolo_enabled
 
     session_id = seed_session(session_db, "yolo-session", "api_server")
     app = web.Application()
@@ -1932,7 +1932,7 @@ async def test_session_yolo_applies_to_every_key_the_guard_reads(auth_adapter, s
     session_id`` and registers approvals under the same expression. Keying
     the toggle differently would flip a bypass nothing reads.
     """
-    from tools.approval import disable_session_yolo, is_session_yolo_enabled
+    from approval.gate import disable_session_yolo, is_session_yolo_enabled
 
     session_id = seed_session(session_db, "yolo-keyed", "api_server")
     app = web.Application()
