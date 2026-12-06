@@ -699,7 +699,8 @@ is_official_repo() {
 # nothing when none answers.
 latest_stable_release() {
     local tag repo
-    repo="$(printf '%s' "$1" | sed -nE 's#^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/?$#\2#p')"
+    repo="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' \
+        | sed -nE 's#^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)([a-z0-9_.-]+/[a-z0-9_.-]+)/?$#\2#p')"
     repo="${repo%.git}"
     tag=""
     if [ -n "$repo" ]; then

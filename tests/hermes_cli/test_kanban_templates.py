@@ -752,10 +752,10 @@ name: Linked Tmpl
 tasks:
   - key: x
     title: "Task X"
-  - key: "y"
+  - key: y
     title: "Task Y"
 links:
-  - [x, "y"]
+  - [x, y]
 """
         kt.save_template("fatal-tmpl", yaml_linked)
 

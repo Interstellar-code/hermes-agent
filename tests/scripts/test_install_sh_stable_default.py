@@ -53,7 +53,11 @@ def test_install_lands_on_the_latest_stable_release(tmp_path, side, start, args,
     _git(origin, "checkout", "-q", "main")
     _git(origin, "commit", "-q", "--allow-empty", "-m", "newer")
     commits["tip"] = _git(origin, "rev-parse", "HEAD")
-    (home / ".gitconfig").write_text(f'[url "file://{origin}"]\n  insteadOf = {OFFICIAL}\n', encoding="utf-8")
+    # A mixed-case GitHub origin should still prefer the published release over an unpublished tag.
+    origin_url = OFFICIAL.replace("github.com", "GitHub.com") if side and start == "before" else OFFICIAL
+    if origin_url != OFFICIAL:
+        _git(origin, "tag", "v1.2.4")
+    (home / ".gitconfig").write_text(f'[url "file://{origin}"]\n  insteadOf = {origin_url}\n', encoding="utf-8")
     (bin_dir / "curl").write_text(
         '#!/bin/sh\ncase "$*" in *api.github.com*) printf \'{\\n  "tag_name": "v1.2.3",\\n}\\n\';; *) exit 22;; esac\n',
         encoding="utf-8")
@@ -62,7 +66,7 @@ def test_install_lands_on_the_latest_stable_release(tmp_path, side, start, args,
            "GIT_CONFIG_NOSYSTEM": "1"}
     if start:
         install.parent.mkdir(parents=True)
-        _git(tmp_path, "clone", "-q", OFFICIAL, str(install), env=env)
+        _git(tmp_path, "clone", "-q", origin_url, str(install), env=env)
         _git(install, "checkout", "-q", "--detach", commits[start])
 
     result = subprocess.run(

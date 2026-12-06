@@ -42,8 +42,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Optional
 
-import hermes_yaml as yaml
-from ruamel.yaml.error import YAMLError
+# Existing templates rely on PyYAML scalar rules (for example bare y/n task keys).
+import yaml
 
 import hermes_cli.kanban_db as _kdb
 # connect() is NOT a real member of kanban_db — it is a PLUGIN-COMPAT pointer whose
@@ -203,7 +203,7 @@ def load_template(slug: str) -> dict:
         raise TemplateNotFound(f"template {slug!r} not readable: {exc}") from exc
     try:
         data = yaml.safe_load(raw)
-    except YAMLError as exc:
+    except yaml.YAMLError as exc:
         raise TemplateValidationError(f"template {slug!r} contains invalid YAML: {exc}") from exc
     return validate_template(data)
 
@@ -265,7 +265,7 @@ def save_template(slug: str, yaml_text: str) -> dict:
         )
     try:
         data = yaml.safe_load(yaml_text)
-    except YAMLError as exc:
+    except yaml.YAMLError as exc:
         raise TemplateValidationError(f"invalid YAML: {exc}") from exc
     if data is None:
         raise TemplateValidationError("template YAML is empty")
@@ -1286,7 +1286,7 @@ def _cmd_template_create(args: argparse.Namespace) -> int:
     if not slug:
         try:
             data = yaml.safe_load(yaml_text) or {}
-        except YAMLError as exc:
+        except yaml.YAMLError as exc:
             print(f"kanban template create: invalid YAML: {exc}", file=sys.stderr)
             return 1
         slug = data.get("slug")
