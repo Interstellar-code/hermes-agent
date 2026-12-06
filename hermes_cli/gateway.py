@@ -3256,6 +3256,31 @@ def _retire_hermes_replace_dropin(system: bool = False) -> bool:
     return True
 
 
+def _retire_systemd_replace_dropin_and_reload(system: bool) -> bool:
+    if not _retire_hermes_replace_dropin(system=system):
+        return False
+    _run_systemctl(["daemon-reload"], system=system, check=True, timeout=30)
+    print(f"↻ Removed the stale Hermes --replace drop-in from the gateway {_service_scope_label(system)} service")
+    return True
+
+
+def _refuse_systemd_replacement(
+    new_unit: str, system: bool, run_as_user: str | None, *, rewrite: bool,
+) -> bool:
+    # Never bake a pytest home into a real user unit during refresh.
+    if rewrite and not system and any(m in new_unit for m in ("/pytest-of-", '/hermes_test"', "/hermes_test/")):
+        return True
+    return gateway_service_owner.refuse_service_write(
+        new_unit, "systemd unit", system=system, run_as_user=run_as_user,
+    )
+
+
+def _write_refreshed_systemd_unit(unit_path: Path, new_unit: str, system: bool) -> None:
+    unit_path.write_text(new_unit, encoding="utf-8")
+    _run_systemctl(["daemon-reload"], system=system, check=True, timeout=30)
+    print(f"↻ Updated gateway {_service_scope_label(system)} service definition to match the current Hermes install")
+
+
 def refresh_systemd_unit_if_needed(system: bool = False) -> bool:
     """Rewrite the installed systemd unit when the generated definition has changed."""
     unit_path = get_systemd_unit_path(system=system)
@@ -3269,31 +3294,18 @@ def refresh_systemd_unit_if_needed(system: bool = False) -> bool:
         return False
     # systemd_unit_is_current is the HERMES_HOME-sync chokepoint; its env mutation persists for the regenerate below.
     current = systemd_unit_is_current(system=system)
-    if _retire_hermes_replace_dropin(system=system):
-        _run_systemctl(["daemon-reload"], system=system, check=True, timeout=30)
-        print(f"↻ Removed the stale Hermes --replace drop-in from the gateway {_service_scope_label(system)} service")
-        if current:
-            return True
-    elif current:
-        return False
+    if current:
+        return _retire_systemd_replace_dropin_and_reload(system)
+    _retire_systemd_replace_dropin_and_reload(system)
 
     expected_user = _read_systemd_user_from_unit(unit_path) if system else None
     new_unit = generate_systemd_unit(system=system, run_as_user=expected_user)
 
-    # Test safety belt: the user unit path is under Path.home(), which conftest does NOT sandbox, and a
-    # pytest-tmp HERMES_HOME baked into the developer's real unit breaks their gateway on next reboot.
-    if not system and any(m in new_unit for m in ("/pytest-of-", '/hermes_test"', "/hermes_test/")):
-        return False
-
-    # Structural variant: refuse ANY temp-dir HERMES_HOME (manual E2E homes lack the pytest markers).
-    # The shared writer gate also keeps the installed unit when the new launcher could not start.
-    if gateway_service_owner.refuse_service_write(new_unit, "systemd unit", system=system, run_as_user=expected_user):
+    if _refuse_systemd_replacement(new_unit, system, expected_user, rewrite=True):
         return False
 
     _prepare_service_launcher(system=system, run_as_user=expected_user)
-    unit_path.write_text(new_unit, encoding="utf-8")
-    _run_systemctl(["daemon-reload"], system=system, check=True, timeout=30)
-    print(f"↻ Updated gateway {_service_scope_label(system)} service definition to match the current Hermes install")
+    _write_refreshed_systemd_unit(unit_path, new_unit, system)
     return True
 
 
@@ -3467,6 +3479,23 @@ def systemd_install(
     if not force_unit_path and not unit_belongs_to_caller(unit_path, system, "overwrite", run_as_user):
         sys.exit(1)
 
+    # Adopt the installed unit's home unless the caller asked to repoint it.
+    exists = unit_path.exists()
+    if exists and not force_unit_path:
+        _sync_hermes_home_from_systemd_unit(system=system)
+    existing = exists and not (force or force_unit_path)
+    current = existing and systemd_unit_is_current(system=system)
+    new_unit = None
+    if not current:
+        if existing and not unit_belongs_to_caller(unit_path, system, "rewrite"):
+            sys.exit(1)
+        expected_user = (_read_systemd_user_from_unit(unit_path) if system else None) if existing else run_as_user
+        new_unit = generate_systemd_unit(system=system, run_as_user=expected_user)
+        if _refuse_systemd_replacement(new_unit, system, expected_user, rewrite=existing):
+            sys.exit(1)
+        # Launcher preparation may fail; do it before stopping a working legacy service.
+        _prepare_service_launcher(system=system, run_as_user=expected_user)
+
     # Offer to remove legacy units first: alongside the new unit they flap-fight for the bot token.
     if has_legacy_hermes_units():
         print()
@@ -3485,15 +3514,13 @@ def systemd_install(
     scope_label = _service_scope_label(system)
     sudo, scope_flag, user_flag = _systemd_cli_bits(system)
 
-    # Existing system units already pin HERMES_HOME; adopt it before any regenerate. A repoint keeps the
-    # caller's home (adopting the old one would regenerate the unit unchanged).
-    if unit_path.exists() and not force_unit_path:
-        _sync_hermes_home_from_systemd_unit(system=system)
 
-    if unit_path.exists() and not (force or force_unit_path):
-        if not systemd_unit_is_current(system=system):
+    if existing:
+        if not current:
+            assert new_unit is not None
             print(f"↻ Repairing outdated {scope_label} systemd service at: {unit_path}")
-            refresh_systemd_unit_if_needed(system=system)
+            _retire_systemd_replace_dropin_and_reload(system)
+            _write_refreshed_systemd_unit(unit_path, new_unit, system)
             if enable_on_startup:
                 _run_systemctl(["enable", get_service_name()], system=system, check=True, timeout=30)
             print(f"✓ {scope_label.capitalize()} service definition updated")
@@ -3519,11 +3546,8 @@ def systemd_install(
         return
 
     unit_path.parent.mkdir(parents=True, exist_ok=True)
-    new_unit = generate_systemd_unit(system=system, run_as_user=run_as_user)
-    if gateway_service_owner.refuse_service_write(new_unit, "systemd unit", system=system, run_as_user=run_as_user):
-        sys.exit(1)
+    assert new_unit is not None
     print(f"Installing {scope_label} systemd service to: {unit_path}")
-    _prepare_service_launcher(system=system, run_as_user=run_as_user)
     unit_path.write_text(new_unit, encoding="utf-8")
 
     _run_systemctl(["daemon-reload"], system=system, check=True, timeout=30)

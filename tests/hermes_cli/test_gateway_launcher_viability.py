@@ -42,6 +42,43 @@ def uncommitted_store_tree(tmp_path, monkeypatch):
     return tree, published
 
 
+@pytest.mark.parametrize("mode", ["fresh", "stale", "force", "force-unit-path"])
+@pytest.mark.parametrize("failure", ["viability", "publication"])
+def test_install_failure_preserves_working_legacy_service(
+        mode, failure, uncommitted_store_tree, tmp_path, monkeypatch, capsys):
+    _, published = uncommitted_store_tree
+    unit = tmp_path / "hermes-gateway.service"
+    if mode != "fresh":
+        unit.write_text("original", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(gw, "get_systemd_unit_path", lambda system=False: unit)
+    monkeypatch.setattr(gateway_service_owner, "unit_belongs_to_caller", lambda *a, **k: True)
+    monkeypatch.setattr(gw, "_sync_hermes_home_from_systemd_unit", lambda **kw: None)
+    monkeypatch.setattr(gw, "systemd_unit_is_current", lambda **kw: False)
+    monkeypatch.setattr(gw, "generate_systemd_unit", lambda **kw: NEW_UNIT)
+    monkeypatch.setattr(gw, "has_legacy_hermes_units", lambda: True)
+    monkeypatch.setattr(gw, "print_legacy_unit_warning", lambda: None)
+    monkeypatch.setattr(gw, "remove_legacy_hermes_units", lambda **kw: (calls.append("remove"), []))
+    monkeypatch.setattr(gw, "_run_systemctl", lambda *a, **kw: calls.append("systemctl"))
+    monkeypatch.setattr(gw, "_ensure_linger_enabled", lambda: calls.append("linger"))
+    if failure == "publication":
+        monkeypatch.setattr("pm.environments.committed_venv", lambda root: tmp_path / "generation")
+        monkeypatch.setattr("hermes_cli._launchers.ensure_install_launchers", lambda *a: [])
+        error = pytest.raises(RuntimeError, match="Could not publish")
+    else:
+        error = pytest.raises(SystemExit)
+    with error:
+        gw.systemd_install(force=mode == "force", force_unit_path=mode == "force-unit-path",
+                           non_interactive=True)
+    assert calls == [] and published == []
+    if mode == "fresh":
+        assert not unit.exists()
+    else:
+        assert unit.read_text(encoding="utf-8") == "original"
+    out = capsys.readouterr().out
+    assert "service definition updated" not in out and "installed and enabled" not in out
+
+
 def test_boot_refresh_keeps_the_installed_unit_when_the_new_launcher_cannot_start(
         uncommitted_store_tree, tmp_path, monkeypatch, capsys):
     tree, published = uncommitted_store_tree
