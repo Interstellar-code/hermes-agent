@@ -12,13 +12,18 @@ stamp. An entry without a SHA is a rumor, not a claim.
 `a6d60eda2aa6d0bf59189a79647ca8e35600a141` (`v0.23.6`, unsigned tag `da946250c0`).
 Normal merge (no graft): actual `merge-base(F, U) == 8fc0374447`.
 
+| Sync anchor | Commit |
+|---|---|
+| v0.23.6 pre-merge base (H) | `8fc0374447` |
+| Post-v0.23.6 merge-base for the next sync | `a6d60eda2a` (applies after this candidate reaches fork `main`) |
+
 **v0.23.6 reconciliation decisions (approved by Rohit 2026-12-06):**
 - **WeCom:** accepted upstream deletion of bundled `plugins/platforms/wecom/` (migrated to Hermes Labs plugin via `hermes_cli/left_core_migration/rows.py`).
 - **Dependencies (`pyproject.toml` / `uv.lock`):** converged PyAV pin to `av==18.1.1` (upstream `18.1.0` was yanked for a double-free bug); retained `pyyaml==6.0.4` in `[project].dependencies` for the pinned Mnemosyne submodule, fork plugins, and compatibility with saved Kanban templates.
 - **Slash commands:** converged `/subgoal` → `/goal add|remove|subgoals` and `/indicator` → `/statusbar indicator`; retained live `/systemprompt`, `/handoff`, `/yolo`, and `/verbose log`.
 - **Moved upstream module owners:** ported fork behaviors onto upstream's new modules — delegation `agent_id` (`agent/subagents/{spawn,continuation,resumable,progress}.py`, `tools/delegate_task_tool.py`, `run_agent.py`), tool schemas/deferral/fail-closed hooks/toolsets (`tools/{schemas,calls,deferral,toolsets}.py`, `agent/tool_executor.py`), approval lifecycle & room exact-`request_id` guard (`approval/{gate,context,clarify_gateway}.py`, `gateway/platforms/api_server*.py`), bundled Langfuse non-migration (`hermes_cli/left_core_migration/{rows,feature_use,__init__}.py`, retaining `_bundled_plugin_selected` for Teams), Kanban template in-process cron (`cron/{jobs,scheduler,scheduler_gateway_gate}.py`), origin-derived release lookups (`scripts/install.sh`), and fail-closed Linux AppImage feed guards on `.fork.` tags (`scripts/releases/linux.py`, `.github/workflows/stable-release.yml`).
 - **Memory submodule:** preserved exact F gitlink `b00c98f328e9060debf2421630d3d9453635766e` (`plugins/memory/_matrix-memory-mnemosyne`), `.gitmodules`, and `plugins/memory/matrix-memory/` shim.
-- **Unverified / open risks:** post-commit preservation gates against R (`check_fork_drops.py --fork-base 8fc0374447`, `--seams-only --after R`), Mnemosyne submodule standalone integration tests (`mnemosyne_hermes`), default cron memory policy (`FORK-REGISTRY.md` below), fork Linux AppImage updater publication policy, full test suite (`run_tests.sh -j 6`), host/credential lifecycle checks, and external SwitchUI cross-project compatibility remain unverified until recorded in the post-R sync report.
+- **Preservation at candidate `241eb5c872`:** 2,172 targeted tests passed (10 skipped) after one TUI retry. All 14 pinned seams and the lockfile check passed. The candidate-scoped drop scan applied 796 reviewed dispositions and found no unexplained drops. See [the sync report](docs/sync-reports/2026-12-06-v0.23.6.md) for reproduction inputs, the retry, and the merge-only acceptance. Full suite, standalone Mnemosyne host integration, default cron memory policy, fork Linux AppImage policy, live host/credential checks, and external SwitchUI compatibility are not verified for release.
 
 **v0.23.4 integration HOLD (2026-11-27).** Fork main before integration was
 `1197aa85317ba0cb92ff9a2615a6320a26ced788`; prior content-integrated tree
